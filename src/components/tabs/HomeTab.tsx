@@ -56,6 +56,7 @@ interface HomeTabProps {
   isActionLoading: boolean;
   isScannerOpen: boolean;
   setIsScannerOpen: (v: boolean) => void;
+  filterBelowMonth?: string;
 }
 
 export default function HomeTab({
@@ -96,6 +97,7 @@ export default function HomeTab({
   isActionLoading,
   isScannerOpen,
   setIsScannerOpen,
+  filterBelowMonth = "All",
 }: HomeTabProps) {
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
@@ -501,6 +503,7 @@ export default function HomeTab({
             subtitle={selectedKiosk}
             category={selectedCategory}
             kiosks={kiosks}
+            filterBelowMonth={filterBelowMonth}
           />
 
           <EditModal

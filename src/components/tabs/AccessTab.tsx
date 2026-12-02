@@ -29,6 +29,7 @@ const MENU_COLUMNS: Array<{
   { key: "stock", label: "Stock", icon: "donut_large", desc: "Stock Summary" },
   { key: "pog", label: "POG", icon: "trending_up", desc: "POG Tracking" },
   { key: "overview", label: "Overview", icon: "analytics", desc: "Analitik Utama" },
+  { key: "analyze", label: "Analyze", icon: "query_stats", desc: "Analisa & Rekomendasi" },
   { key: "temp", label: "Database", icon: "database", desc: "Manajemen Data" },
   {
     key: "access",
@@ -50,6 +51,7 @@ function buildNormalizedRuleRow(
       stock: !!base.stock,
       pog: !!base.pog,
       overview: !!base.overview,
+      analyze: base.analyze !== undefined ? !!base.analyze : true,
       temp: !!base.temp,
       access: !!base.access,
     };
@@ -61,6 +63,7 @@ function buildNormalizedRuleRow(
     stock: true,
     pog: true,
     overview: isBA,
+    analyze: true,
     temp: isBA,
     access: isBA,
   };

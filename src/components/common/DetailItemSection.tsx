@@ -1,5 +1,5 @@
 import React from "react";
-import { MONTH_KEYS } from "../../utils/constants";
+import { MONTH_KEYS, resolveMonthIdxFromFilter } from "../../utils/constants";
 import {
   cleanForMatch,
   extractExpFromLot,
@@ -18,6 +18,7 @@ interface DetailItemSectionProps {
   subtitle: string;
   category?: string;
   kiosks?: any[];
+  filterBelowMonth?: string;
 }
 
 export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
@@ -31,6 +32,7 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
   subtitle,
   category,
   kiosks = [],
+  filterBelowMonth = "All",
 }) => {
   const getConditionBadge = (cond: any) => {
     const condition = String(cond).toLowerCase();
@@ -65,7 +67,9 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
     );
   };
 
-  const currentMonthIdx = new Date().getMonth();
+  const resolvedFilterIdx = resolveMonthIdxFromFilter(filterBelowMonth);
+  const currentMonthIdx =
+    resolvedFilterIdx !== -1 ? resolvedFilterIdx : new Date().getMonth();
   const prevMonthIdx = currentMonthIdx === 0 ? 11 : currentMonthIdx - 1;
   const prevMonthKey = MONTH_KEYS[prevMonthIdx];
 
@@ -81,6 +85,9 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
           </div>
           <p className="text-[11px] text-[#8E94B7] font-semibold uppercase tracking-wider">
             {subtitle}
+            {filterBelowMonth && filterBelowMonth !== "All"
+              ? ` · ${filterBelowMonth}`
+              : ""}
           </p>
           {category && (
             <p className="text-[9px] text-primary font-bold uppercase tracking-widest mt-0.5">

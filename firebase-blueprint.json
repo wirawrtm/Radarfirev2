@@ -41,6 +41,7 @@
         "stock": { "type": "boolean" },
         "pog": { "type": "boolean" },
         "overview": { "type": "boolean" },
+        "analyze": { "type": "boolean" },
         "temp": { "type": "boolean" },
         "access": { "type": "boolean" },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },

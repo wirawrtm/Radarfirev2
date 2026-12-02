@@ -1,3 +1,5 @@
+import { waitIfLiveStressSignal } from "../utils/liveStress";
+
 export const ORIGINAL_SCRIPT_URL =
   "https://script.google.com/macros/s/AKfycbxUUPKhsEo-LencnYjex3gOhVl7w2tS154VCICVbqGfFSBLAwzv0P7XOu9oMTE1jTUg1g/exec";
 
@@ -25,5 +27,6 @@ export const customFetch = async (input: RequestInfo | URL, init?: RequestInit) 
     primaryUrl = url.replace(ORIGINAL_SCRIPT_URL, SCRIPT_URL);
   }
 
+  await waitIfLiveStressSignal("api");
   return originalFetch(primaryUrl, init);
 };

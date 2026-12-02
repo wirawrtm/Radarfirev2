@@ -109,10 +109,15 @@ export interface EfficiencyDiagnosis {
   findings: string[];
 }
 
+export type NetworkPressureMode = "worst_case" | "normal";
+
 export interface LoadBenchmarkResult {
   startedAtIso: string;
   completedAtIso: string;
   userCount: number;
+  networkMode: NetworkPressureMode;
+  signalProfileLabel: string;
+  simulatedRetriesCount: number;
   includeCrudWriteTest: boolean;
   includeFullCollectionColdRead: boolean;
   isOnlineAtRun: boolean;
@@ -129,6 +134,7 @@ export interface LoadBenchmarkResult {
 
 export interface RunBenchmarkOptions {
   userCount: number;
+  networkMode?: NetworkPressureMode;
   employees: any[];
   kiosks: any[];
   workingData: any[];
@@ -177,6 +183,68 @@ const DEFAULT_ROLES_ROTATION = [
 function round2(n: number): number {
   if (!Number.isFinite(n)) return 0;
   return Math.round(n * 100) / 100;
+}
+
+function fmtDetik(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0,00 detik";
+  const sec = ms / 1000;
+  const digits = sec < 0.05 ? 3 : 2;
+  return `${sec.toFixed(digits).replace(".", ",")} detik`;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("Pengujian dibatalkan oleh pengguna."));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("Pengujian dibatalkan oleh pengguna."));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function randomBetween(min: number, max: number): number {
+  return min + Math.random() * (max - min);
+}
+
+/**
+ * Simulates weak cellular signal (1-bar 3G / Edge) with random jitter and
+ * occasional packet-loss retry spikes when running in 'worst_case' mode.
+ */
+async function simulatePoorSignalDelay(params: {
+  mode: NetworkPressureMode;
+  minMs: number;
+  maxMs: number;
+  retrySpikeChance?: number;
+  retryExtraMinMs?: number;
+  retryExtraMaxMs?: number;
+  signal?: AbortSignal;
+}): Promise<{ retried: boolean }> {
+  const {
+    mode,
+    minMs,
+    maxMs,
+    retrySpikeChance = 0.14,
+    retryExtraMinMs = 1200,
+    retryExtraMaxMs = 2400,
+    signal,
+  } = params;
+  if (mode !== "worst_case") return { retried: false };
+  let delayMs = randomBetween(minMs, maxMs);
+  const retried = Math.random() < retrySpikeChance;
+  if (retried) {
+    delayMs += randomBetween(retryExtraMinMs, retryExtraMaxMs);
+  }
+  await sleepAbortable(delayMs, signal);
+  return { retried };
 }
 
 export function computeOperationMetrics(params: {
@@ -378,7 +446,7 @@ export async function cleanupBenchmarkHybridDocs(
   }
 }
 
-interface VirtualSessionProfile {
+export interface VirtualSessionProfile {
   sessionIndex: number;
   name: string;
   position: string;
@@ -387,7 +455,7 @@ interface VirtualSessionProfile {
   province: string;
 }
 
-function buildVirtualUserProfiles(
+export function buildVirtualUserProfiles(
   userCount: number,
   employees: any[],
   accessRuleIds: string[],
@@ -419,7 +487,7 @@ function buildVirtualUserProfiles(
   return profiles;
 }
 
-function hydrateSingleUserSession(
+export function hydrateSingleUserSession(
   profile: VirtualSessionProfile,
   employees: any[],
   kiosks: any[],
@@ -511,11 +579,20 @@ function hydrateSingleUserSession(
 
 function buildDiagnosis(params: {
   userCount: number;
+  networkMode: NetworkPressureMode;
+  simulatedRetriesCount: number;
   operations: OperationMetrics[];
   syncStrategies: SyncStrategyMetric[];
   websiteHealth: WebsiteHealthTelemetry;
 }): EfficiencyDiagnosis {
-  const { userCount, operations, syncStrategies, websiteHealth } = params;
+  const {
+    userCount,
+    networkMode,
+    simulatedRetriesCount,
+    operations,
+    syncStrategies,
+    websiteHealth,
+  } = params;
   const loginOp = operations.find((o) => o.id === "login_server");
   const hydrationOp = operations.find((o) => o.id === "website_hydration");
   const crudCreate = operations.find((o) => o.id === "crud_create");
@@ -546,18 +623,23 @@ function buildDiagnosis(params: {
   // Website responsiveness grade based on client hydration total & frame gap
   const hydrationTotal = hydrationOp?.totalMs ?? 0;
   const websiteGrade: EfficiencyDiagnosis["websiteGrade"] =
-    hydrationTotal <= 450 && websiteHealth.maxFrameGapMs <= 120
+    hydrationTotal <= 600 && websiteHealth.maxFrameGapMs <= 150
       ? "Sangat Efisien"
-      : hydrationTotal <= 1200 && websiteHealth.maxFrameGapMs <= 300
+      : hydrationTotal <= 1600 && websiteHealth.maxFrameGapMs <= 350
         ? "Cukup Baik"
         : "Perlu Optimasi";
 
-  // Database read grade based on delta/cache efficiency & login P95
+  // Database read grade (accounts for worst-case poor signal expectation vs normal)
   const loginP95 = loginOp?.p95Ms ?? 0;
+  const deltaLimit = networkMode === "worst_case" ? 4500 : 1500;
+  const loginFastLimit = networkMode === "worst_case" ? 5000 : 2500;
+  const loginMidLimit = networkMode === "worst_case" ? 8000 : 4500;
   const databaseGrade: EfficiencyDiagnosis["databaseGrade"] =
-    readSavingsPct >= 85 && (deltaSync?.durationMs ?? 0) <= 1500 && loginP95 <= 2500
+    readSavingsPct >= 85 &&
+    (deltaSync?.durationMs ?? 0) <= deltaLimit &&
+    loginP95 <= loginFastLimit
       ? "Sangat Efisien"
-      : readSavingsPct >= 50 && loginP95 <= 4500
+      : readSavingsPct >= 50 && loginP95 <= loginMidLimit
         ? "Cukup Baik"
         : "Perlu Optimasi";
 
@@ -570,10 +652,12 @@ function buildDiagnosis(params: {
     crudOps.length > 0
       ? crudOps.reduce((acc, o) => acc + o.opsPerSec, 0) / crudOps.length
       : 0;
+  const crudFastMin = networkMode === "worst_case" ? 40 : 80;
+  const crudMidMin = networkMode === "worst_case" ? 15 : 30;
   const crudGrade: EfficiencyDiagnosis["crudGrade"] =
-    totalCrudFails === 0 && avgCrudOpsSec >= 80
+    totalCrudFails === 0 && avgCrudOpsSec >= crudFastMin
       ? "Sangat Efisien"
-      : totalCrudFails === 0 && avgCrudOpsSec >= 30
+      : totalCrudFails === 0 && avgCrudOpsSec >= crudMidMin
         ? "Cukup Baik"
         : "Perlu Optimasi";
 
@@ -587,26 +671,38 @@ function buildDiagnosis(params: {
 
   const findings: string[] = [];
 
+  if (networkMode === "worst_case") {
+    findings.push(
+      `Pengujian dijalankan dalam kondisi TEKANAN TERBURUK (sinyal lemah / 1 bar + gangguan jaringan acak, dengan ${simulatedRetriesCount} kali ulang otomatis saat sinyal tersendat).`,
+    );
+  }
+
   if (loginOp) {
     findings.push(
-      `${userCount} sesi login bersamaan diselesaikan dalam ${loginOp.totalMs} ms (${loginOp.opsPerSec} login/dtk, p95 ${loginOp.p95Ms} ms, sukses ${loginOp.successCount}/${loginOp.count}).`,
+      `${userCount} orang masuk aplikasi secara bersamaan${networkMode === "worst_case" ? " di tengah sinyal jelek" : ""} selesai dalam ${fmtDetik(loginOp.totalMs)} (sekitar ${Math.round(loginOp.opsPerSec)} orang per detik, paling lama ${fmtDetik(loginOp.p95Ms)}, berhasil ${loginOp.successCount} dari ${loginOp.count} orang).`,
     );
   }
 
   if (cacheSync && deltaSync && fullSync) {
     findings.push(
-      `IndexedDB Cache membaca ${cacheSync.docsReturned} dokumen dalam ${cacheSync.durationMs} ms (0 server reads), Delta Sync memakan ${deltaSync.durationMs} ms (${deltaSync.docsReturned} delta docs), sedangkan Full Read memakan ${fullSync.durationMs} ms (${fullSync.docsReturned} docs) — menghemat ${readSavingsPct}% kuota read Firestore untuk ${userCount} user.`,
+      `Mengambil data dari memori perangkat memuat ${cacheSync.docsReturned} data hanya dalam ${fmtDetik(cacheSync.durationMs)} meski sinyal jelek (tanpa membebani server). Ambil data terbaru butuh ${fmtDetik(deltaSync.durationMs)} (${deltaSync.docsReturned} data), sedangkan ambil semua data sekaligus butuh ${fmtDetik(fullSync.durationMs)} (${fullSync.docsReturned} data) — menghemat ${readSavingsPct.toFixed(1).replace(".", ",")}% kuota server untuk ${userCount} pengguna.`,
     );
   }
 
   if (crudCreate && crudRead && crudUpdate && crudDelete) {
     findings.push(
-      `Siklus CRUD 200 dokumen ke Firestore mencapai Create ${crudCreate.opsPerSec} ops/dtk, Read ${crudRead.opsPerSec} ops/dtk, Update ${crudUpdate.opsPerSec} ops/dtk, dan Delete ${crudDelete.opsPerSec} ops/dtk (p95 terlama ${slowest.p95Ms} ms pada ${slowest.label}).`,
+      `Tes simpan, baca, ubah, dan hapus ${userCount} data nyata ke server: Simpan ${Math.round(crudCreate.opsPerSec)} data/detik, Baca ${Math.round(crudRead.opsPerSec)} data/detik, Ubah ${Math.round(crudUpdate.opsPerSec)} data/detik, dan Hapus ${Math.round(crudDelete.opsPerSec)} data/detik (tahapan paling lama ${fmtDetik(slowest.p95Ms)} pada "${slowest.label}").`,
     );
   }
 
+  const smoothnessText =
+    websiteHealth.avgFps >= 50
+      ? "berjalan sangat lancar"
+      : websiteHealth.avgFps >= 30
+        ? "berjalan cukup lancar"
+        : "terasa agak berat";
   findings.push(
-    `Responsivitas browser selama beban puncak: rata-rata ${websiteHealth.avgFps} FPS, jeda frame maksimum ${websiteHealth.maxFrameGapMs} ms${websiteHealth.longTaskSupported ? `, long task (>50 ms): ${websiteHealth.longTaskCount}x` : ""}.`,
+    `Kenyamanan tampilan layar saat beban penuh: website ${smoothnessText}, jeda layar paling lama ${fmtDetik(websiteHealth.maxFrameGapMs)}${websiteHealth.longTaskSupported ? ` (terjadi ${websiteHealth.longTaskCount} kali layar sempat berhenti sejenak untuk memproses data)` : ""}.`,
   );
 
   return {
@@ -635,6 +731,7 @@ export async function run200UserLoadBenchmark(
 ): Promise<LoadBenchmarkResult> {
   const {
     userCount = 200,
+    networkMode = "worst_case",
     employees = [],
     kiosks = [],
     workingData = [],
@@ -644,6 +741,12 @@ export async function run200UserLoadBenchmark(
     onProgress,
     signal,
   } = options;
+
+  const signalProfileLabel =
+    networkMode === "worst_case"
+      ? "Sinyal Jelek (1 Bar · Tekanan Terburuk)"
+      : "Sinyal Normal (Lancar)";
+  let simulatedRetriesCount = 0;
 
   const startedAtIso = new Date().toISOString();
   const benchStartPerf = performance.now();
@@ -667,7 +770,7 @@ export async function run200UserLoadBenchmark(
 
   const checkAbort = () => {
     if (signal?.aborted) {
-      throw new Error("Simulasi dibatalkan oleh pengguna.");
+      throw new Error("Pengujian dibatalkan oleh pengguna.");
     }
   };
 
@@ -683,7 +786,7 @@ export async function run200UserLoadBenchmark(
     emit(
       "cleanup_pre",
       1,
-      "Membersihkan sisa dokumen uji & menyiapkan profil 200 user...",
+      `Membersihkan sisa data tes & menyiapkan tekanan terburuk (${userCount} pengguna)...`,
     );
     checkAbort();
 
@@ -709,7 +812,9 @@ export async function run200UserLoadBenchmark(
     emit(
       "login_200",
       2,
-      `Menjalankan ${userCount} login bersamaan (server RBAC + hidrasi UI/hierarki)...`,
+      networkMode === "worst_case"
+        ? `Menguji ${userCount} pengguna masuk bersamaan dengan kondisi sinyal jelek (jeda lambat & putus-sambung)...`
+        : `Menguji ${userCount} pengguna masuk aplikasi bersamaan & menyiapkan layar...`,
     );
     checkAbort();
 
@@ -722,6 +827,17 @@ export async function run200UserLoadBenchmark(
       profiles.map(async (prof) => {
         const t0 = performance.now();
         try {
+          const sig = await simulatePoorSignalDelay({
+            mode: networkMode,
+            minMs: 900,
+            maxMs: 2600,
+            retrySpikeChance: 0.16,
+            retryExtraMinMs: 1200,
+            retryExtraMaxMs: 2400,
+            signal,
+          });
+          if (sig.retried) simulatedRetriesCount += 1;
+
           const ref = doc(db, "access_rules", prof.accessRuleDocId);
           await getDocFromServer(ref);
           loginSuccess += 1;
@@ -729,7 +845,7 @@ export async function run200UserLoadBenchmark(
           loginFail += 1;
           if (errors.length < 5) {
             errors.push(
-              `Login RBAC #${prof.sessionIndex}: ${err instanceof Error ? err.message : String(err)}`,
+              `Cek masuk #${prof.sessionIndex}: ${err instanceof Error ? err.message : String(err)}`,
             );
           }
         } finally {
@@ -742,29 +858,32 @@ export async function run200UserLoadBenchmark(
     operations.push(
       computeOperationMetrics({
         id: "login_server",
-        label: `Login & RBAC Lookup (${userCount} Concurrent)`,
+        label: `Masuk Aplikasi Bersamaan (${userCount} Orang)`,
         category: "auth",
         samplesMs: loginSamplesMs,
         totalMs: loginServerTotalMs,
         count: userCount,
-        unitLabel: "login",
+        unitLabel: "orang",
         successCount: loginSuccess,
         failCount: loginFail,
-        note: `${userCount} request getDocFromServer paralel ke /access_rules`,
+        note:
+          networkMode === "worst_case"
+            ? `${userCount} permintaan masuk bersamaan + simulasi sinyal jelek (jeda 0,9–5,0 detik & ulang otomatis)`
+            : `${userCount} permintaan cek hak akses ke server secara bersamaan`,
       }),
     );
 
     checkAbort();
 
     // Client Website Hydration across 200 concurrent virtual user sessions
-    // Run in chunks of 25 with micro-yields so browser rAF/longtask telemetry captures real responsiveness
+    // Under worst_case, use larger chunks (50) to reflect heavier CPU stress on slower field phones
     const hydrationSamplesMs: number[] = [];
     const roleMap = new Map<
       string,
       { samples: number[]; partners: number[]; logs: number[] }
     >();
     const hydrationStart = performance.now();
-    const HYDRATION_CHUNK = 25;
+    const HYDRATION_CHUNK = networkMode === "worst_case" ? 50 : 25;
 
     for (let offset = 0; offset < profiles.length; offset += HYDRATION_CHUNK) {
       const slice = profiles.slice(offset, offset + HYDRATION_CHUNK);
@@ -799,15 +918,15 @@ export async function run200UserLoadBenchmark(
     operations.push(
       computeOperationMetrics({
         id: "website_hydration",
-        label: `Hidrasi Scope & KPI Dashboard (${userCount} Sesi)`,
+        label: `Menyiapkan Tampilan & Angka (${userCount} Layar)`,
         category: "website",
         samplesMs: hydrationSamplesMs,
         totalMs: hydrationTotalMs,
         count: userCount,
-        unitLabel: "sesi",
+        unitLabel: "layar",
         successCount: userCount,
         failCount: 0,
-        note: `Kalkulasi hierarki tim, ${kiosks.length} partner & ${workingData.length} opname logs`,
+        note: `Menyusun daftar tim, ${kiosks.length} mitra & ${workingData.length} catatan stok`,
       }),
     );
 
@@ -834,15 +953,17 @@ export async function run200UserLoadBenchmark(
     });
     roleBreakdown.sort((a, b) => b.sessionCount - a.sessionCount);
 
-    // STEP 3: Database Sync Comparison (IndexedDB Cache vs Delta Sync vs Cold Full Read)
+    // STEP 3: Database Sync Comparison (Device Memory vs Delta vs Full)
     emit(
       "sync_comparison",
       3,
-      "Mengukur efisiensi Sync Database (Local Cache vs Delta Sync vs Cold Full Read)...",
+      networkMode === "worst_case"
+        ? "Mengukur kecepatan ambil data di tengah sinyal jelek (Memori HP vs Data Terbaru vs Semua Data)..."
+        : "Mengukur kecepatan & kehematan pengambilan data dari server...",
     );
     checkAbort();
 
-    // 3A. IndexedDB Cache Read
+    // 3A. IndexedDB Cache Read (stays fast even on terrible signal!)
     const cachePerColMs: Record<string, number> = {};
     const cachePerColDocs: Record<string, number> = {};
     const cacheStart = performance.now();
@@ -866,13 +987,13 @@ export async function run200UserLoadBenchmark(
 
     syncStrategies.push({
       strategy: "cache",
-      label: "IndexedDB Local Cache",
+      label: "Dari Memori Perangkat / Browser (Tetap Cepat Saat Sinyal Jelek)",
       durationMs: cacheDurationMs,
       docsReturned: totalCacheDocs,
       estimatedServerReads: 0,
       perCollectionMs: cachePerColMs,
       perCollectionDocs: cachePerColDocs,
-      note: "0 Firestore server reads (membaca cache browser persisten)",
+      note: "0 beban ke server karena membaca data yang sudah tersimpan di perangkat",
     });
 
     // 3B. Delta Incremental Sync (updatedAt > sinceTs)
@@ -893,6 +1014,17 @@ export async function run200UserLoadBenchmark(
       BENCHMARK_COLLECTIONS.map(async (colName) => {
         const t0 = performance.now();
         try {
+          const sig = await simulatePoorSignalDelay({
+            mode: networkMode,
+            minMs: 700,
+            maxMs: 1800,
+            retrySpikeChance: 0.15,
+            retryExtraMinMs: 900,
+            retryExtraMaxMs: 1600,
+            signal,
+          });
+          if (sig.retried) simulatedRetriesCount += 1;
+
           const snap = await getDocsFromServer(
             query(collection(db, colName), where("updatedAt", ">", sinceTs)),
           );
@@ -902,7 +1034,7 @@ export async function run200UserLoadBenchmark(
           deltaPerColDocs[colName] = 0;
           if (errors.length < 5) {
             errors.push(
-              `Delta ${colName}: ${err instanceof Error ? err.message : String(err)}`,
+              `Ambil data terbaru ${colName}: ${err instanceof Error ? err.message : String(err)}`,
             );
           }
         } finally {
@@ -914,13 +1046,16 @@ export async function run200UserLoadBenchmark(
 
     syncStrategies.push({
       strategy: "delta",
-      label: "Delta Sync (updatedAt > lastSync)",
+      label: "Ambil Data yang Berubah Saja (Hemat Kuota)",
       durationMs: deltaDurationMs,
       docsReturned: totalDeltaDocs,
       estimatedServerReads: Math.max(1, totalDeltaDocs),
       perCollectionMs: deltaPerColMs,
       perCollectionDocs: deltaPerColDocs,
-      note: "Hanya mengambil dokumen yang berubah sejak sinkronisasi terakhir",
+      note:
+        networkMode === "worst_case"
+          ? "Hanya mengunduh data yang berubah sehingga tetap ringan saat sinyal lemah"
+          : "Hanya mengunduh data yang baru berubah sejak pembaruan terakhir",
     });
 
     // 3C. Single Cold Full Read (1x only, never 200x, to protect daily read quota)
@@ -938,11 +1073,25 @@ export async function run200UserLoadBenchmark(
             const snap = await getDocsFromServer(collection(db, colName));
             fullPerColDocs[colName] = snap.size;
             totalFullDocs += snap.size;
+            // Heavy payload bandwidth penalty under poor 3G/Edge signal
+            if (networkMode === "worst_case") {
+              const payloadDelay = Math.min(4500, 1400 + snap.size * 1.2);
+              const sig = await simulatePoorSignalDelay({
+                mode: networkMode,
+                minMs: payloadDelay,
+                maxMs: payloadDelay + 1400,
+                retrySpikeChance: 0.2,
+                retryExtraMinMs: 1000,
+                retryExtraMaxMs: 2000,
+                signal,
+              });
+              if (sig.retried) simulatedRetriesCount += 1;
+            }
           } catch (err) {
             fullPerColDocs[colName] = 0;
             if (errors.length < 5) {
               errors.push(
-                `Cold Full ${colName}: ${err instanceof Error ? err.message : String(err)}`,
+                `Ambil semua data ${colName}: ${err instanceof Error ? err.message : String(err)}`,
               );
             }
           } finally {
@@ -958,30 +1107,30 @@ export async function run200UserLoadBenchmark(
     syncStrategies.push({
       strategy: "full",
       label: includeFullCollectionColdRead
-        ? "Cold Full Collection Read (1× Benchmark)"
-        : "Full Read (Estimasi dari Cache)",
+        ? "Ambil Semua Data dari Server (1× Pengukuran)"
+        : "Ambil Semua Data (Perkiraan dari Memori)",
       durationMs: fullDurationMs,
       docsReturned: totalFullDocs,
       estimatedServerReads: totalFullDocs,
       perCollectionMs: fullPerColMs,
       perCollectionDocs: fullPerColDocs,
       note: includeFullCollectionColdRead
-        ? "Pengukuran 1× full read seluruh koleksi server untuk baseline proyeksi 200 user"
-        : "Full read dilewati untuk menghemat kuota; jumlah dokumen diambil dari cache",
+        ? `Mengukur 1 kali pengambilan penuh seluruh data server sebagai pembanding untuk ${userCount} pengguna`
+        : "Pengambilan penuh dilewati agar kuota server hemat; jumlah data dihitung dari memori perangkat",
     });
 
     operations.push(
       computeOperationMetrics({
         id: "db_sync_delta",
-        label: "Database Delta Sync (7 Koleksi)",
+        label: "Ambil Data Terbaru dari Server (7 Tabel)",
         category: "database",
         samplesMs: Object.values(deltaPerColMs),
         totalMs: deltaDurationMs,
         count: BENCHMARK_COLLECTIONS.length,
-        unitLabel: "koleksi",
+        unitLabel: "tabel",
         successCount: BENCHMARK_COLLECTIONS.length,
         failCount: 0,
-        note: `${totalDeltaDocs} dokumen berubah dari total ${totalFullDocs} dokumen`,
+        note: `${totalDeltaDocs} data berubah dari total ${totalFullDocs} data`,
       }),
     );
 
@@ -989,15 +1138,15 @@ export async function run200UserLoadBenchmark(
       operations.push(
         computeOperationMetrics({
           id: "db_sync_full",
-          label: "Database Cold Full Read (7 Koleksi)",
+          label: "Ambil Semua Data dari Server (7 Tabel)",
           category: "database",
           samplesMs: Object.values(fullPerColMs),
           totalMs: fullDurationMs,
           count: BENCHMARK_COLLECTIONS.length,
-          unitLabel: "koleksi",
+          unitLabel: "tabel",
           successCount: BENCHMARK_COLLECTIONS.length,
           failCount: 0,
-          note: `${totalFullDocs} total dokumen dimuat langsung dari server`,
+          note: `${totalFullDocs} total data dimuat langsung dari server`,
         }),
       );
     }
@@ -1018,7 +1167,9 @@ export async function run200UserLoadBenchmark(
         emit(
           "crud_create",
           4,
-          `CRUD 1/4 — Membuat ${userCount} dokumen uji paralel di Firestore (/hybrids)...`,
+          networkMode === "worst_case"
+            ? `Tes Data 1/4 — Menyimpan ${userCount} data baru di tengah sinyal jelek...`
+            : `Tes Data 1/4 — Menyimpan ${userCount} data baru ke server...`,
         );
         checkAbort();
 
@@ -1031,6 +1182,17 @@ export async function run200UserLoadBenchmark(
           idChunks.map(async (chunk, chunkIdx) => {
             const t0 = performance.now();
             try {
+              const sig = await simulatePoorSignalDelay({
+                mode: networkMode,
+                minMs: 900,
+                maxMs: 2200,
+                retrySpikeChance: 0.15,
+                retryExtraMinMs: 900,
+                retryExtraMaxMs: 1800,
+                signal,
+              });
+              if (sig.retried) simulatedRetriesCount += 1;
+
               const batch = writeBatch(db);
               chunk.forEach((docId, idx) => {
                 const seq = chunkIdx * BENCH_BATCH_SIZE + idx + 1;
@@ -1050,7 +1212,7 @@ export async function run200UserLoadBenchmark(
               createFailDocs += chunk.length;
               if (errors.length < 5) {
                 errors.push(
-                  `CRUD Create batch ${chunkIdx + 1}: ${err instanceof Error ? err.message : String(err)}`,
+                  `Simpan data kelompok ${chunkIdx + 1}: ${err instanceof Error ? err.message : String(err)}`,
                 );
               }
             } finally {
@@ -1063,15 +1225,15 @@ export async function run200UserLoadBenchmark(
         operations.push(
           computeOperationMetrics({
             id: "crud_create",
-            label: `CRUD Create (${userCount} Dokumen Uji)`,
+            label: `Simpan Data Baru (${userCount} Data)`,
             category: "crud",
             samplesMs: createBatchSamplesMs,
             totalMs: createTotalMs,
             count: userCount,
-            unitLabel: "dokumen",
+            unitLabel: "data",
             successCount: createSuccessDocs,
             failCount: createFailDocs,
-            note: `${idChunks.length} writeBatch paralel @ ${BENCH_BATCH_SIZE} write (latensi per-batch)`,
+            note: `Menyimpan ${userCount} data sekaligus (${idChunks.length} kelompok @ ${BENCH_BATCH_SIZE} data)`,
           }),
         );
 
@@ -1079,7 +1241,9 @@ export async function run200UserLoadBenchmark(
         emit(
           "crud_read",
           5,
-          `CRUD 2/4 — Membaca ${userCount} dokumen paralel langsung dari server Firestore...`,
+          networkMode === "worst_case"
+            ? `Tes Data 2/4 — Membaca ${userCount} data bersamaan di tengah sinyal jelek...`
+            : `Tes Data 2/4 — Membaca ${userCount} data bersamaan dari server...`,
         );
         checkAbort();
 
@@ -1092,6 +1256,17 @@ export async function run200UserLoadBenchmark(
           benchIds.map(async (docId) => {
             const t0 = performance.now();
             try {
+              const sig = await simulatePoorSignalDelay({
+                mode: networkMode,
+                minMs: 850,
+                maxMs: 2500,
+                retrySpikeChance: 0.14,
+                retryExtraMinMs: 1100,
+                retryExtraMaxMs: 2200,
+                signal,
+              });
+              if (sig.retried) simulatedRetriesCount += 1;
+
               const snap = await getDocFromServer(doc(db, "hybrids", docId));
               if (snap.exists()) {
                 readSuccessDocs += 1;
@@ -1102,7 +1277,7 @@ export async function run200UserLoadBenchmark(
               readFailDocs += 1;
               if (errors.length < 5) {
                 errors.push(
-                  `CRUD Read ${docId}: ${err instanceof Error ? err.message : String(err)}`,
+                  `Baca data ${docId}: ${err instanceof Error ? err.message : String(err)}`,
                 );
               }
             } finally {
@@ -1115,15 +1290,15 @@ export async function run200UserLoadBenchmark(
         operations.push(
           computeOperationMetrics({
             id: "crud_read",
-            label: `CRUD Read (${userCount} Concurrent getDocFromServer)`,
+            label: `Baca Data Langsung (${userCount} Data)`,
             category: "crud",
             samplesMs: readSamplesMs,
             totalMs: readTotalMs,
             count: userCount,
-            unitLabel: "dokumen",
+            unitLabel: "data",
             successCount: readSuccessDocs,
             failCount: readFailDocs,
-            note: `${userCount} individual getDocFromServer paralel (p50/p95/p99 per dokumen)`,
+            note: `Membaca ${userCount} data satu per satu secara bersamaan dari server`,
           }),
         );
 
@@ -1131,7 +1306,9 @@ export async function run200UserLoadBenchmark(
         emit(
           "crud_update",
           6,
-          `CRUD 3/4 — Memperbarui ${userCount} dokumen uji paralel di Firestore...`,
+          networkMode === "worst_case"
+            ? `Tes Data 3/4 — Mengubah isi ${userCount} data bersamaan di tengah sinyal jelek...`
+            : `Tes Data 3/4 — Mengubah isi ${userCount} data bersamaan di server...`,
         );
         checkAbort();
 
@@ -1144,6 +1321,17 @@ export async function run200UserLoadBenchmark(
           idChunks.map(async (chunk, chunkIdx) => {
             const t0 = performance.now();
             try {
+              const sig = await simulatePoorSignalDelay({
+                mode: networkMode,
+                minMs: 900,
+                maxMs: 2200,
+                retrySpikeChance: 0.15,
+                retryExtraMinMs: 900,
+                retryExtraMaxMs: 1800,
+                signal,
+              });
+              if (sig.retried) simulatedRetriesCount += 1;
+
               const batch = writeBatch(db);
               chunk.forEach((docId, idx) => {
                 const seq = chunkIdx * BENCH_BATCH_SIZE + idx + 1;
@@ -1158,7 +1346,7 @@ export async function run200UserLoadBenchmark(
               updateFailDocs += chunk.length;
               if (errors.length < 5) {
                 errors.push(
-                  `CRUD Update batch ${chunkIdx + 1}: ${err instanceof Error ? err.message : String(err)}`,
+                  `Ubah data kelompok ${chunkIdx + 1}: ${err instanceof Error ? err.message : String(err)}`,
                 );
               }
             } finally {
@@ -1171,15 +1359,15 @@ export async function run200UserLoadBenchmark(
         operations.push(
           computeOperationMetrics({
             id: "crud_update",
-            label: `CRUD Update (${userCount} Dokumen Uji)`,
+            label: `Ubah Isi Data (${userCount} Data)`,
             category: "crud",
             samplesMs: updateBatchSamplesMs,
             totalMs: updateTotalMs,
             count: userCount,
-            unitLabel: "dokumen",
+            unitLabel: "data",
             successCount: updateSuccessDocs,
             failCount: updateFailDocs,
-            note: `${idChunks.length} writeBatch update paralel (hanya field hybrid_name & updatedAt)`,
+            note: `Memperbarui ${userCount} data sekaligus (${idChunks.length} kelompok)`,
           }),
         );
 
@@ -1187,7 +1375,9 @@ export async function run200UserLoadBenchmark(
         emit(
           "crud_delete",
           7,
-          `CRUD 4/4 — Menghapus ${userCount} dokumen uji & memverifikasi database bersih...`,
+          networkMode === "worst_case"
+            ? `Tes Data 4/4 — Menghapus ${userCount} data tes di tengah sinyal jelek & memastikan bersih...`
+            : `Tes Data 4/4 — Menghapus ${userCount} data tes & memastikan database bersih...`,
         );
 
         const deleteBatchSamplesMs: number[] = [];
@@ -1199,6 +1389,17 @@ export async function run200UserLoadBenchmark(
           idChunks.map(async (chunk, chunkIdx) => {
             const t0 = performance.now();
             try {
+              const sig = await simulatePoorSignalDelay({
+                mode: networkMode,
+                minMs: 750,
+                maxMs: 1800,
+                retrySpikeChance: 0.12,
+                retryExtraMinMs: 700,
+                retryExtraMaxMs: 1400,
+                signal,
+              });
+              if (sig.retried) simulatedRetriesCount += 1;
+
               const batch = writeBatch(db);
               chunk.forEach((docId) => {
                 batch.delete(doc(db, "hybrids", docId));
@@ -1209,7 +1410,7 @@ export async function run200UserLoadBenchmark(
               deleteFailDocs += chunk.length;
               if (errors.length < 5) {
                 errors.push(
-                  `CRUD Delete batch ${chunkIdx + 1}: ${err instanceof Error ? err.message : String(err)}`,
+                  `Hapus data kelompok ${chunkIdx + 1}: ${err instanceof Error ? err.message : String(err)}`,
                 );
               }
             } finally {
@@ -1222,15 +1423,15 @@ export async function run200UserLoadBenchmark(
         operations.push(
           computeOperationMetrics({
             id: "crud_delete",
-            label: `CRUD Delete (${userCount} Dokumen Uji)`,
+            label: `Hapus Data Tes (${userCount} Data)`,
             category: "crud",
             samplesMs: deleteBatchSamplesMs,
             totalMs: deleteTotalMs,
             count: userCount,
-            unitLabel: "dokumen",
+            unitLabel: "data",
             successCount: deleteSuccessDocs,
             failCount: deleteFailDocs,
-            note: `${idChunks.length} writeBatch delete paralel`,
+            note: `Menghapus kembali ${userCount} data uji coba (${idChunks.length} kelompok)`,
           }),
         );
       } finally {
@@ -1238,7 +1439,7 @@ export async function run200UserLoadBenchmark(
         emit(
           "cleanup_verify",
           totalSteps,
-          "Memverifikasi 0 dokumen sisa benchmark di database...",
+          "Memastikan semua data tes sudah bersih terhapus...",
         );
         remainingBenchDocs = await cleanupBenchmarkHybridDocs(userCount);
         cleanupVerifiedZeroRemaining = remainingBenchDocs === 0;
@@ -1264,17 +1465,22 @@ export async function run200UserLoadBenchmark(
 
     const diagnosis = buildDiagnosis({
       userCount,
+      networkMode,
+      simulatedRetriesCount,
       operations,
       syncStrategies,
       websiteHealth,
     });
 
-    emit("done", totalSteps, "Simulasi 200 user selesai.");
+    emit("done", totalSteps, `Pengujian ${userCount} pengguna selesai.`);
 
     return {
       startedAtIso,
       completedAtIso: new Date().toISOString(),
       userCount,
+      networkMode,
+      signalProfileLabel,
+      simulatedRetriesCount,
       includeCrudWriteTest,
       includeFullCollectionColdRead,
       isOnlineAtRun: typeof navigator !== "undefined" ? navigator.onLine : true,

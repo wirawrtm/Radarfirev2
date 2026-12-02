@@ -103,7 +103,7 @@ service cloud.firestore {
 
     function isValidAccessRule(data) {
       return data.keys().hasAll(['doc_id', 'position', 'home', 'partner', 'stock', 'pog', 'overview', 'temp', 'access', 'ownerUid', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['doc_id', 'position', 'home', 'partner', 'stock', 'pog', 'overview', 'temp', 'access', 'ownerUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['doc_id', 'position', 'home', 'partner', 'stock', 'pog', 'overview', 'analyze', 'temp', 'access', 'ownerUid', 'createdAt', 'updatedAt']) &&
         isValidId(data.doc_id) &&
         isStr(data.position, 1, 100) &&
         data.home is bool &&
@@ -111,6 +111,7 @@ service cloud.firestore {
         data.stock is bool &&
         data.pog is bool &&
         data.overview is bool &&
+        (!('analyze' in data) || data.analyze is bool) &&
         data.temp is bool &&
         data.access is bool &&
         isValidId(data.ownerUid) &&
@@ -298,7 +299,7 @@ service cloud.firestore {
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['position', 'home', 'partner', 'stock', 'pog', 'overview', 'temp', 'access', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['position', 'home', 'partner', 'stock', 'pog', 'overview', 'analyze', 'temp', 'access', 'updatedAt']);
       allow delete: if isValidId(roleId);
     }
 

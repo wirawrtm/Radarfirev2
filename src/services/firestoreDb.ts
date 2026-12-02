@@ -289,6 +289,7 @@ function parseAccessAndSkuMetaDocs(accessDocs: any[]): Record<string, Record<str
         stock: !!docItem.stock,
         pog: !!docItem.pog,
         overview: !!docItem.overview,
+        analyze: docItem.analyze !== undefined ? !!docItem.analyze : true,
         temp: !!docItem.temp,
         access: !!docItem.access,
       };
@@ -381,7 +382,7 @@ export async function checkHasRemoteUpdates(sinceMs: number): Promise<boolean> {
         getDocs(query(collection(db, "opname_logs"), where("updatedAt", ">", sinceTs), limit(1))),
         getDocs(query(collection(db, "partners"), where("updatedAt", ">", sinceTs), limit(1))),
       ]),
-      4000,
+      6000,
       "Timeout checking remote updates",
     );
     return !opnameSnap.empty || !partnerSnap.empty;
@@ -462,7 +463,7 @@ export async function fetchAllFirestoreData(
     try {
       const snap = await raceTimeout(
         getDocs(getScopedQuery(colName, user)),
-        15000,
+        25000,
         `Koneksi lambat / timeout saat memuat ${colName}.`,
       );
       return snap.docs.map((d) => ({ doc_id: d.id, ...(d.data() as any) })) as T[];
@@ -494,7 +495,7 @@ export async function fetchAllFirestoreData(
       try {
         const deltaSnap = await raceTimeout(
           getDocs(query(colRef, where("updatedAt", ">", sinceTs))),
-          6500,
+          10000,
           `Delta query timeout (${colName})`,
         );
         deltaSnap.docs.forEach((d) => {
@@ -928,6 +929,7 @@ export async function migrateNormalizedDatasetToFirestore(
         stock: !!perms.stock,
         pog: !!perms.pog,
         overview: !!perms.overview,
+        analyze: perms.analyze !== undefined ? !!perms.analyze : true,
         temp: !!perms.temp,
         access: !!perms.access,
         ownerUid,
@@ -1110,6 +1112,7 @@ export async function saveAccessRulesFirestore(
         stock: !!perms.stock,
         pog: !!perms.pog,
         overview: !!perms.overview,
+        analyze: perms.analyze !== undefined ? !!perms.analyze : true,
         temp: !!perms.temp,
         access: !!perms.access,
         ownerUid,
@@ -1148,8 +1151,11 @@ export async function upsertPartnerFirestore(
   const docId = toValidDocId(partner.doc_id);
   const path = `partners/${docId}`;
   const ref = doc(db, "partners", docId);
+  let actualCreate = isCreate;
   try {
-    if (isCreate) {
+    const existingSnap = await getDoc(ref);
+    actualCreate = !existingSnap.exists();
+    if (actualCreate) {
       await setDoc(ref, {
         doc_id: docId,
         partner_name: clampStr(partner.partner_name, 160, docId),
@@ -1176,7 +1182,7 @@ export async function upsertPartnerFirestore(
       });
     }
   } catch (err) {
-    handleFirestoreError(err, isCreate ? OperationType.CREATE : OperationType.UPDATE, path);
+    handleFirestoreError(err, actualCreate ? OperationType.CREATE : OperationType.UPDATE, path);
   }
 }
 
@@ -1213,8 +1219,11 @@ export async function upsertEmployeeFirestore(
     status: emp.status === "Nonaktif" ? "Nonaktif" : "Aktif",
   };
 
+  let actualCreate = isCreate;
   try {
-    if (isCreate) {
+    const existingSnap = await getDoc(ref);
+    actualCreate = !existingSnap.exists();
+    if (actualCreate) {
       await setDoc(ref, {
         doc_id: docId,
         ...baseFields,
@@ -1229,7 +1238,7 @@ export async function upsertEmployeeFirestore(
       });
     }
   } catch (err) {
-    handleFirestoreError(err, isCreate ? OperationType.CREATE : OperationType.UPDATE, path);
+    handleFirestoreError(err, actualCreate ? OperationType.CREATE : OperationType.UPDATE, path);
   }
 }
 
@@ -1816,23 +1825,26 @@ export async function resolvePartnerIdByName(
     area: "-",
   };
 
+  const partnerSnap = await getDoc(doc(db, "partners", finalId)).catch(() => null);
   try {
-    await setDoc(doc(db, "partners", finalId), {
-      doc_id: finalId,
-      partner_name: newName,
-      category: "R1",
-      pic_employee_id: null,
-      pic_name: "-",
-      division_group: "Field Corn",
-      province: "Central Java",
-      area: "-",
-      ownerUid: user?.uid || "public",
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    if (!partnerSnap || !partnerSnap.exists()) {
+      await setDoc(doc(db, "partners", finalId), {
+        doc_id: finalId,
+        partner_name: newName,
+        category: "R1",
+        pic_employee_id: null,
+        pic_name: "-",
+        division_group: "Field Corn",
+        province: "Central Java",
+        area: "-",
+        ownerUid: user?.uid || "public",
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
     existingPartners.push(newPartner);
   } catch (err) {
-    // fallback
+    handleFirestoreError(err, OperationType.CREATE, `partners/${finalId}`);
   }
 
   return finalId;
@@ -1988,7 +2000,29 @@ export async function addOpnameLogFirestore(
     updated_by: normalizeOpnameUpdatedBy(params.updatedBy),
   };
 
-  const existingLot = params.existingLots.find((l) => toValidDocId(l.doc_id) === lotNo);
+  let existingLot = params.existingLots.find((l) => toValidDocId(l.doc_id) === lotNo);
+  if (!existingLot) {
+    const lotSnap = await getDoc(doc(db, "lots", lotNo)).catch(() => null);
+    if (lotSnap?.exists()) {
+      existingLot = { doc_id: lotNo, ...(lotSnap.data() as any) } as LotFsDoc;
+    }
+  }
+
+  let resolvedExistingLog = existingLog;
+  let resolvedLogId = logId;
+  if (!resolvedExistingLog) {
+    const prefSnap = await getDoc(doc(db, "opname_logs", preferredLogId)).catch(() => null);
+    if (prefSnap?.exists()) {
+      resolvedExistingLog = { doc_id: preferredLogId, ...(prefSnap.data() as any) } as OpnameLogFsDoc;
+      resolvedLogId = preferredLogId;
+    } else {
+      const legSnap = await getDoc(doc(db, "opname_logs", legacyLogId)).catch(() => null);
+      if (legSnap?.exists()) {
+        resolvedExistingLog = { doc_id: legacyLogId, ...(legSnap.data() as any) } as OpnameLogFsDoc;
+        resolvedLogId = legacyLogId;
+      }
+    }
+  }
 
   const ops: any[] = [];
   if (!existingLot) {
@@ -2012,23 +2046,23 @@ export async function addOpnameLogFirestore(
     if (lotSkuOp) ops.push(lotSkuOp);
   }
 
-  if (existingLog) {
+  if (resolvedExistingLog) {
     ops.push({
       type: "update" as const,
       colName: "opname_logs",
-      docId: logId,
+      docId: resolvedLogId,
       data: {
         partner_id: partnerId,
         lot_no: lotNo,
         ...(skuVal ? { sku: skuVal } : {}),
-        checker_id: checkerId ?? existingLog.checker_id ?? null,
+        checker_id: checkerId ?? resolvedExistingLog.checker_id ?? null,
         crop_year: cropYear,
         [params.monthKey]: cell,
       },
     });
   } else {
     const payload: Record<string, any> = {
-      doc_id: logId,
+      doc_id: resolvedLogId,
       partner_id: partnerId,
       lot_no: lotNo,
       sku: skuVal || null,
@@ -2042,12 +2076,12 @@ export async function addOpnameLogFirestore(
     ops.push({
       type: "create" as const,
       colName: "opname_logs",
-      docId: logId,
+      docId: resolvedLogId,
       data: payload,
     });
   }
   if (skuVal) {
-    const logSkuOp = buildSkuMetaOp(ownerUid, "LOG", logId, skuVal);
+    const logSkuOp = buildSkuMetaOp(ownerUid, "LOG", resolvedLogId, skuVal);
     if (logSkuOp) ops.push(logSkuOp);
   }
 
@@ -2421,8 +2455,13 @@ export async function bulkAddOpnameLogsFirestore(
     const partnerId = r.partner_id ? toValidDocId(r.partner_id) : null;
     const checkerId = r.checker_id ? toValidDocId(r.checker_id) : null;
     const cropYear = clampStr(r.crop_year || "FY2026", 12, "FY2026");
-    const logId = toValidDocId(`${partnerId || "NO_PRT"}_${lotNo}_${cropYear}`);
-    const existingLog = existingLogsMap.get(logId);
+    const preferredLogId = toValidDocId(
+      `${partnerId || "NO_PRT"}_${lotNo}_${checkerId || "NO_CHK"}_${cropYear}`,
+    );
+    const legacyLogId = toValidDocId(`${partnerId || "NO_PRT"}_${lotNo}_${cropYear}`);
+    const existingLog =
+      existingLogsMap.get(preferredLogId) || existingLogsMap.get(legacyLogId);
+    const logId = existingLog ? toValidDocId(existingLog.doc_id) : preferredLogId;
 
     if (existingLog) {
       const updateData: Record<string, any> = {
@@ -2896,6 +2935,52 @@ export async function bulkUpdateOpnameLogsFirestore(
 }
 
 /**
+ * Carry over prior month idle stock balances into a target month cell on existing /opname_logs
+ * documents with in=0, pog=0, and updated_by="admin" so sales visits remain untracked until verified.
+ */
+export async function carryoverOpnameLogsMonthFirestore(
+  items: Array<{
+    doc_id: string;
+    idleKg: number;
+  }>,
+  targetMonthKey: (typeof FISCAL_MONTH_COLS)[number]["key"],
+): Promise<number> {
+  const ops: Array<{
+    type: "update";
+    colName: string;
+    docId: string;
+    data: Record<string, any>;
+  }> = [];
+
+  for (const item of items) {
+    const docId = toValidDocId(item.doc_id, "");
+    const idleKg = Math.max(0, Number(item.idleKg) || 0);
+    if (!docId || idleKg <= 0) continue;
+
+    ops.push({
+      type: "update",
+      colName: "opname_logs",
+      docId,
+      data: {
+        [targetMonthKey]: {
+          in: 0,
+          idle: Number(idleKg.toFixed(4)),
+          pog: 0,
+          updated_by: "admin" as OpnameUpdatedBy,
+        },
+      },
+    });
+  }
+
+  if (ops.length === 0) {
+    throw new Error("Tidak ada lot bersaldo > 0 yang siap disalin ke bulan tujuan.");
+  }
+
+  await commitInChunks(ops, 10);
+  return ops.length;
+}
+
+/**
  * Bulk update existing Partner documents in Firestore /partners.
  */
 export async function bulkUpdatePartnersFirestore(
@@ -3008,4 +3093,174 @@ export async function bulkUpdateEmployeesFirestore(
   if (ops.length === 0) throw new Error("Nama Lengkap Employee wajib diisi.");
   await commitInChunks(ops, 15);
   return updatedCreds;
+}
+
+/**
+ * Lookup lot metadata purely from Firestore (or normalized in-memory snapshot) without legacy /api calls.
+ */
+export async function lookupLotInfoFirestore(
+  lotNoInput: string,
+  currentDataset?: NormalizedDataset | null,
+): Promise<{
+  desc: string;
+  crops: string;
+  drDate: string;
+  expDate: string;
+  aging: string;
+  channel: string;
+} | null> {
+  const lotNo = toValidDocId(String(lotNoInput || "").trim().toUpperCase(), "");
+  if (!lotNo) return null;
+
+  let lot = currentDataset?.lots?.find(
+    (l) => toValidDocId(l.doc_id) === lotNo || cleanForMatch(l.doc_id) === cleanForMatch(lotNo),
+  );
+  if (!lot) {
+    try {
+      const snap = await getDoc(doc(db, "lots", lotNo));
+      if (snap.exists()) {
+        lot = { doc_id: snap.id, ...(snap.data() as any) } as LotFsDoc;
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (!lot) return null;
+
+  let hybrid = lot.hybrid_id
+    ? currentDataset?.hybrids?.find((h) => toValidDocId(h.doc_id) === toValidDocId(lot!.hybrid_id!))
+    : undefined;
+  if (!hybrid && lot.hybrid_id) {
+    try {
+      const hybSnap = await getDoc(doc(db, "hybrids", toValidDocId(lot.hybrid_id)));
+      if (hybSnap.exists()) {
+        hybrid = unpackHybridDoc({ doc_id: hybSnap.id, ...(hybSnap.data() as any) });
+      }
+    } catch {
+      // ignore optional hybrid lookup error
+    }
+  }
+
+  let aging = "-";
+  if (lot.shipping_date && lot.shipping_date !== "N/A" && lot.shipping_date !== "-") {
+    const startMs = new Date(lot.shipping_date).getTime();
+    if (!isNaN(startMs)) {
+      const m = Math.round((Date.now() - startMs) / (1000 * 3600 * 24) / 30.416);
+      aging = String(Math.max(0, m));
+    }
+  }
+
+  const drDate = lot.shipping_date ? formatToDDMMYYYY(lot.shipping_date) : "N/A";
+  const expDate = lot.exp_date ? formatToDDMMYYYY(lot.exp_date) : extractExpFromLot(lotNo);
+
+  return {
+    desc: hybrid?.hybrid_name || "",
+    crops: hybrid?.crop_type || "",
+    drDate,
+    expDate,
+    aging,
+    channel: "",
+  };
+}
+
+/**
+ * Pure-Firestore monthly consolidation: carries over the latest prior month idle stock
+ * into targetMonthCalendarIdx (JS 0..11) for opname logs not yet verified by sales in that month.
+ */
+export async function consolidateOpnameMonthFirestore(
+  targetMonthCalendarIdx: number,
+  dataset: NormalizedDataset,
+): Promise<{ updatedCount: number }> {
+  const targetFiscalIdx = FISCAL_MONTH_COLS.findIndex((m) => m.mIdx === targetMonthCalendarIdx);
+  if (targetFiscalIdx < 0) {
+    throw new Error("Bulan tujuan konsolidasi tidak valid.");
+  }
+  const targetCol = FISCAL_MONTH_COLS[targetFiscalIdx];
+
+  const itemsToCarry: Array<{ doc_id: string; idleKg: number }> = [];
+  for (const log of dataset.opname_logs || []) {
+    const existingTarget = log[targetCol.key];
+    if (existingTarget && normalizeOpnameUpdatedBy(existingTarget.updated_by) === "sales") {
+      continue;
+    }
+
+    let priorIdle = 0;
+    let foundPrior = false;
+    for (let i = targetFiscalIdx - 1; i >= 0; i--) {
+      const priorCell = log[FISCAL_MONTH_COLS[i].key];
+      if (priorCell) {
+        priorIdle = Math.max(0, Number(priorCell.idle) || 0);
+        foundPrior = true;
+        break;
+      }
+    }
+
+    if (foundPrior && priorIdle > 0) {
+      itemsToCarry.push({ doc_id: log.doc_id, idleKg: priorIdle });
+    }
+  }
+
+  if (itemsToCarry.length === 0) {
+    return { updatedCount: 0 };
+  }
+
+  const updatedCount = await carryoverOpnameLogsMonthFirestore(itemsToCarry, targetCol.key);
+  return { updatedCount };
+}
+
+/**
+ * Pure-Firestore move of an opname log's latest monthly input cell to a target calendar month (0..11).
+ */
+export async function moveOpnameLogMonthFirestore(
+  rowNumberOrDocId: number | string,
+  targetMonthCalendarIdx: number,
+  dataset: NormalizedDataset,
+): Promise<void> {
+  const targetCol = FISCAL_MONTH_COLS.find((m) => m.mIdx === targetMonthCalendarIdx);
+  if (!targetCol) {
+    throw new Error("Bulan tujuan tidak valid.");
+  }
+
+  const targetLog =
+    typeof rowNumberOrDocId === "number"
+      ? dataset.opname_logs[rowNumberOrDocId - 1]
+      : dataset.opname_logs.find((l) => l.doc_id === String(rowNumberOrDocId));
+  if (!targetLog) {
+    throw new Error("Dokumen Opname Log tidak ditemukan di Firestore.");
+  }
+
+  let sourceKey: (typeof FISCAL_MONTH_COLS)[number]["key"] | null = null;
+  let sourceCell: MonthlyOpnameCell | null = null;
+  for (let i = FISCAL_MONTH_COLS.length - 1; i >= 0; i--) {
+    const k = FISCAL_MONTH_COLS[i].key;
+    const cell = targetLog[k];
+    if (cell) {
+      sourceKey = k;
+      sourceCell = cell;
+      break;
+    }
+  }
+
+  if (!sourceKey || !sourceCell) {
+    throw new Error("Baris tidak memiliki data bulan yang dapat dipindahkan.");
+  }
+  if (sourceKey === targetCol.key) {
+    return;
+  }
+
+  const path = `opname_logs/${toValidDocId(targetLog.doc_id)}`;
+  try {
+    await updateDoc(doc(db, "opname_logs", toValidDocId(targetLog.doc_id)), {
+      [sourceKey]: null,
+      [targetCol.key]: {
+        in: Math.max(0, Number(sourceCell.in) || 0),
+        idle: Math.max(0, Number(sourceCell.idle) || 0),
+        pog: Math.max(0, Number(sourceCell.pog) || 0),
+        updated_by: normalizeOpnameUpdatedBy(sourceCell.updated_by),
+      },
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
 }

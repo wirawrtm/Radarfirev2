@@ -2,7 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   auth,
-  BOOTSTRAPPED_ADMIN_EMAIL,
+  BOOTSTRAPPED_ADMIN_EMAILS,
   isBootstrappedAdminEmail,
   signInWithGooglePopup,
   signOutFirebase,
@@ -30,6 +30,7 @@ import {
   type NormalizedDataset,
 } from "../utils/firestoreNormalization";
 import { customFetch } from "../utils/api";
+import { waitIfLiveStressSignal } from "../utils/liveStress";
 import { SCRIPT_URL, DEFAULT_ACCESS_RULES } from "../utils/constants";
 import { useOnlineStatus } from "../hooks/useOnlineStatus";
 import { cleanForMatch, extractExpFromLot } from "../utils/formatters";
@@ -120,7 +121,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [isSyncingOfflineQueue, setIsSyncingOfflineQueue] = useState(false);
   const [offlineSyncBanner, setOfflineSyncBanner] = useState<string | null>(null);
   const [listenerRetryTick, setListenerRetryTick] = useState(0);
-  const autoSyncAttemptedRef = useRef(false);
   const firestoreDatasetRef = useRef<NormalizedDataset | null>(null);
   const syncingQueueRef = useRef(false);
   const wasOfflineRef = useRef(!isOnline);
@@ -147,7 +147,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const unsub = onAuthStateChanged(auth, (user) => {
       if (user && (!user.emailVerified || !isBootstrappedAdminEmail(user.email))) {
         setAuthError(
-          `Akses admin ditolak untuk ${user.email || "akun ini"}. Login admin hanya untuk ${BOOTSTRAPPED_ADMIN_EMAIL}.`,
+          `Akses admin ditolak untuk ${user.email || "akun ini"}. Login admin hanya untuk ${BOOTSTRAPPED_ADMIN_EMAILS.join(" / ")}.`,
         );
         setFirebaseUser(null);
         setIsAuthReady(true);
@@ -204,6 +204,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           await ensureUserBootstrap(verifiedAdmin);
         }
 
+        await waitIfLiveStressSignal("firestore");
         const data = await fetchAllFirestoreData(verifiedAdmin, options);
         setFirestoreReadError(null);
         const resolvedMode = data.syncMode || "delta";
@@ -248,7 +249,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         setFirestoreReadError(
           isPermDenied
-            ? `Akses baca & edit belum aktif di Firestore Rules (${ACTIVE_DB_LABEL}). Login dengan ${BOOTSTRAPPED_ADMIN_EMAIL} atau publikasikan firestore.rules.`
+            ? `Akses baca & edit belum aktif di Firestore Rules (${ACTIVE_DB_LABEL}). Publikasikan firestore.rules agar akses terbuka berjalan.`
             : `Gagal terhubung ke database Firebase (${ACTIVE_DB_LABEL}). Periksa koneksi internet Anda.`,
         );
         setFirestoreDataset((prev) => prev || EMPTY_DATASET);
@@ -471,7 +472,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               items: entry.items,
               currentDataset: dataset,
             }),
-            9000,
+            15000,
             "Koneksi terlalu lambat saat mengirim antrean offline.",
           );
           removeOfflineActivityById(entry.id);
@@ -538,12 +539,27 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       const src = json.data;
+      const srcEmployees = Array.isArray(src.employees) ? src.employees : [];
+      const srcChannels = Array.isArray(src.channels) ? src.channels : [];
+      const srcWorking = Array.isArray(src.workingData) ? src.workingData : [];
+      const srcDr = Array.isArray(src.drSalesData) ? src.drSalesData : [];
+      if (
+        srcEmployees.length === 0 &&
+        srcChannels.length === 0 &&
+        srcWorking.length === 0 &&
+        srcDr.length === 0
+      ) {
+        throw new Error(
+          "Database sumber (Google Sheets / lokal) kosong — sinkronisasi dibatalkan agar data Firestore tidak terhapus.",
+        );
+      }
+
       setMigrationStage("Menormalisasi struktur data untuk Firestore...");
       const normalized = buildNormalizedCollections({
-        employees: Array.isArray(src.employees) ? src.employees : [],
-        kiosks: Array.isArray(src.channels) ? src.channels : [],
-        workingRows: Array.isArray(src.workingData) ? src.workingData : [],
-        drSalesRows: Array.isArray(src.drSalesData) ? src.drSalesData : [],
+        employees: srcEmployees,
+        kiosks: srcChannels,
+        workingRows: srcWorking,
+        drSalesRows: srcDr,
       });
 
       const rules =
@@ -567,7 +583,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [reloadFromFirestore]);
 
-  // Pure Delta Mode: Smart Cache + Delta Sync on startup (with offline cache fallback)
+  // Pure Delta Mode: Smart Cache + Delta Sync on startup (100% Firestore, no legacy /api overwrite)
   useEffect(() => {
     if (!isAuthReady) return;
     let cancelled = false;
@@ -576,57 +592,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       try {
         const loaded = await reloadFromFirestore();
         if (cancelled || !loaded) return;
-
-        // Only attempt auto-seed from Sheets when online
-        if (typeof navigator !== "undefined" && !navigator.onLine) {
-          return;
-        }
-
-        const isCompletelyEmpty =
-          loaded.employees.length === 0 &&
-          loaded.partners.length === 0 &&
-          loaded.hybrids.length === 0 &&
-          loaded.lots.length === 0 &&
-          loaded.dr_shipments.length === 0 &&
-          loaded.opname_logs.length === 0;
-
-        const hasStaleLegacyFormat =
-          loaded.opname_logs.length > 0 &&
-          loaded.opname_logs.some(
-            (l) => l.checker_id && !String(l.doc_id || "").includes(l.checker_id),
-          );
-
-        const agusEmp = loaded.employees.find(
-          (e) => String(e.full_name || "").trim().toLowerCase() === "agus herdianto",
-        );
-        const agusDirectReports = agusEmp
-          ? loaded.employees.filter((e) => e.upline_id === agusEmp.doc_id)
-          : [];
-        const hasCorruptedHierarchyOrLots =
-          loaded.employees.length > 192 ||
-          agusDirectReports.length > 6 ||
-          agusDirectReports.some((e) =>
-            String(e.position || "").toLowerCase().includes("sales agronomist"),
-          ) ||
-          loaded.employees.filter(
-            (e) => String(e.full_name || "").trim().toLowerCase() === "christien yunianto",
-          ).length > 1 ||
-          loaded.lots.some(
-            (l) =>
-              (l.doc_id === "PL52B1003" || l.doc_id === "PJ52B1003") && !l.hybrid_id,
-          );
-
-        if (
-          (isCompletelyEmpty || hasStaleLegacyFormat || hasCorruptedHierarchyOrLots) &&
-          !autoSyncAttemptedRef.current
-        ) {
-          autoSyncAttemptedRef.current = true;
-          try {
-            await syncFromSourceToFirestore();
-          } catch (syncErr) {
-            console.warn("Auto-sync dari database sumber gagal:", syncErr);
-          }
-        }
       } catch (err) {
         console.error("Failed to initialize Firestore data:", err);
       }
@@ -641,7 +606,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     firebaseUser,
     listenerRetryTick,
     reloadFromFirestore,
-    syncFromSourceToFirestore,
   ]);
 
   // Auto-flush queued offline submissions when internet returns
@@ -761,7 +725,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch (err: any) {
       const msg =
         err?.message ||
-        `Gagal autentikasi. Gunakan akun ${BOOTSTRAPPED_ADMIN_EMAIL}.`;
+        `Gagal autentikasi. Gunakan akun ${BOOTSTRAPPED_ADMIN_EMAILS.join(" / ")}.`;
       setAuthError(msg);
       throw err;
     }

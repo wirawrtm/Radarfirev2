@@ -10,7 +10,7 @@ import {
   getFirestore,
   initializeFirestore,
   persistentLocalCache,
-  persistentSingleTabManager,
+  persistentMultipleTabManager,
   doc,
   getDocFromServer,
   type Firestore,
@@ -26,7 +26,7 @@ function createFirestoreClient(): Firestore {
       app,
       {
         localCache: persistentLocalCache({
-          tabManager: persistentSingleTabManager({ forceOwnership: true }),
+          tabManager: persistentMultipleTabManager(),
         }),
       },
       firestoreDatabaseId,
@@ -42,11 +42,14 @@ export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = "villatama11@gmail.com";
-export const BOOTSTRAPPED_ADMIN_EMAILS = [BOOTSTRAPPED_ADMIN_EMAIL] as const;
+export const BOOTSTRAPPED_ADMIN_EMAILS = [
+  "villatama11@gmail.com",
+  "vilab2325@gmail.com",
+] as const;
 
 export function isBootstrappedAdminEmail(email?: string | null): boolean {
   const normalized = String(email || "").trim().toLowerCase();
-  return normalized === BOOTSTRAPPED_ADMIN_EMAIL;
+  return (BOOTSTRAPPED_ADMIN_EMAILS as readonly string[]).includes(normalized);
 }
 
 export enum OperationType {
@@ -109,7 +112,7 @@ export async function testConnection(): Promise<boolean> {
     await Promise.race([
       getDocFromServer(doc(db, "test", "connection")),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("the client is offline (timeout)")), 3500),
+        setTimeout(() => reject(new Error("the client is offline (timeout)")), 8000),
       ),
     ]);
     return true;
@@ -134,7 +137,7 @@ export async function signInWithGooglePopup(): Promise<User> {
   if (!user.emailVerified || !isBootstrappedAdminEmail(user.email)) {
     await signOut(auth);
     throw new Error(
-      `Akses ditolak untuk ${user.email || "akun ini"}. Database Firebase hanya dapat diakses oleh akun ${BOOTSTRAPPED_ADMIN_EMAIL}.`,
+      `Akses ditolak untuk ${user.email || "akun ini"}. Login admin hanya untuk ${BOOTSTRAPPED_ADMIN_EMAILS.join(" atau ")}.`,
     );
   }
   return user;

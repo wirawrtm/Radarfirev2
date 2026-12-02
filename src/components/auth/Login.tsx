@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { AdvantaLogo } from "../../AdvantaLogo";
 import { useFirebase } from "../../contexts/FirebaseContext";
-import { BOOTSTRAPPED_ADMIN_EMAIL, isBootstrappedAdminEmail } from "../../firebase";
+import { BOOTSTRAPPED_ADMIN_EMAILS, isBootstrappedAdminEmail } from "../../firebase";
 import firebaseConfig from "../../../firebase-applet-config.json";
 
 interface LoginProps {
@@ -24,12 +24,12 @@ export const Login: React.FC<LoginProps> = ({ onLogin, onClose }) => {
       const emailLower = String(fbUser.email || "").trim().toLowerCase();
       if (!isBootstrappedAdminEmail(emailLower)) {
         setErrorMsg(
-          `Akses admin ditolak. Perubahan & pengelolaan database hanya dapat dilakukan oleh ${BOOTSTRAPPED_ADMIN_EMAIL}.`,
+          `Akses admin ditolak. Login admin opsional hanya untuk ${BOOTSTRAPPED_ADMIN_EMAILS.join(" atau ")}.`,
         );
         return;
       }
       onLogin({
-        name: fbUser.displayName || "Admin Villatama",
+        name: fbUser.displayName || "Admin RADAR",
         position: "Business Analyst",
         division: "All",
         group: "All",
@@ -44,7 +44,7 @@ export const Login: React.FC<LoginProps> = ({ onLogin, onClose }) => {
     } catch (err: any) {
       setErrorMsg(
         err?.message ||
-          `Gagal login dengan Google. Gunakan akun ${BOOTSTRAPPED_ADMIN_EMAIL}.`,
+          `Gagal login dengan Google. Gunakan akun ${BOOTSTRAPPED_ADMIN_EMAILS.join(" / ")}.`,
       );
     } finally {
       setGoogleLoading(false);
@@ -87,9 +87,9 @@ export const Login: React.FC<LoginProps> = ({ onLogin, onClose }) => {
                 Akun Admin (Opsional)
               </h2>
               <p className="text-xs text-[#747687] mt-1">
-                Dashboard dapat diakses &amp; diedit oleh semua pengunjung tanpa login. Masuk opsional dengan akun{" "}
+                Dashboard dapat diakses &amp; diedit oleh semua pengunjung tanpa login email. Login admin opsional:{" "}
                 <span className="font-mono font-bold text-[#181a2c]">
-                  {BOOTSTRAPPED_ADMIN_EMAIL}
+                  {BOOTSTRAPPED_ADMIN_EMAILS.join(" / ")}
                 </span>
                 .
               </p>
@@ -120,7 +120,7 @@ export const Login: React.FC<LoginProps> = ({ onLogin, onClose }) => {
                   <span className="material-symbols-outlined text-lg">
                     verified_user
                   </span>
-                  <span>Masuk dengan Google ({BOOTSTRAPPED_ADMIN_EMAIL})</span>
+                  <span>Masuk dengan Google (Admin)</span>
                 </>
               )}
             </button>

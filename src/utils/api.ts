@@ -1,4 +1,5 @@
 import { ORIGINAL_SCRIPT_URL, SCRIPT_URL } from "./constants";
+import { waitIfLiveStressSignal } from "./liveStress";
 
 export const customFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const originalFetch = window.fetch;
@@ -18,5 +19,6 @@ export const customFetch = async (input: RequestInfo | URL, init?: RequestInit) 
     primaryUrl = url.replace(ORIGINAL_SCRIPT_URL, SCRIPT_URL);
   }
 
+  await waitIfLiveStressSignal("api");
   return originalFetch(primaryUrl, init);
 };

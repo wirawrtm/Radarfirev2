@@ -10,12 +10,12 @@ import React, {
 import { AdvantaLogo } from "../AdvantaLogo";
 import { UserIcon } from "../UserIcon";
 import {
-  SCRIPT_URL,
   INDO_MONTHS,
   DEFAULT_ACCESS_RULES,
   DEFAULT_POSITIONS,
+  resolveMonthIdxFromFilter,
+  formatShortMonthLabel,
 } from "../utils/constants";
-import { customFetch } from "../utils/api";
 import {
   cleanForMatch,
   getValidCategory,
@@ -41,6 +41,15 @@ import {
 } from "../utils/hierarchy";
 import { LogoutConfirmModal } from "./modals/LogoutConfirmModal";
 import { LoadBenchmarkModal } from "./modals/LoadBenchmarkModal";
+import { LiveStressFloatingBar } from "./modals/LiveStressFloatingBar";
+import {
+  getLiveStressState,
+  startBackgroundBenchmark,
+  startLiveStress,
+  stopLiveStress,
+  subscribeLiveStress,
+  updateLiveStressDataset,
+} from "../utils/liveStress";
 import type { OverviewDimension } from "./tabs/OverviewTab";
 import { useFirebase } from "../contexts/FirebaseContext";
 import {
@@ -49,10 +58,13 @@ import {
   toValidDocId,
 } from "../utils/firestoreNormalization";
 import {
+  consolidateOpnameMonthFirestore,
   deleteEmployeeFirestore,
   deletePartnerFirestore,
   ensureSuperUserAdityaFirestore,
   generateUniqueFsId,
+  lookupLotInfoFirestore,
+  moveOpnameLogMonthFirestore,
   saveAccessRulesFirestore,
   saveBatchActivityToFirestore,
   upsertEmployeeFirestore,
@@ -72,6 +84,7 @@ import {
 import { lazyWithRetry } from "../utils/lazyWithRetry";
 
 const OverviewTab = lazyWithRetry(() => import("./tabs/OverviewTab"));
+const AnalyzeTab = lazyWithRetry(() => import("./tabs/AnalyzeTab"));
 const HomeTab = lazyWithRetry(() => import("./tabs/HomeTab"));
 const PartnerTab = lazyWithRetry(() => import("./tabs/PartnerTab"));
 const StockSummaryTab = lazyWithRetry(() => import("./tabs/StockSummaryTab"));
@@ -106,8 +119,31 @@ const Dashboard = ({
 }: any) => {
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const dropdownRef = useRef(null);
+  const [isMonthDropdownOpen, setIsMonthDropdownOpen] = useState(false);
+  const monthDropdownRef = useRef<HTMLDivElement | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
   const [isUserSwitching, setIsUserSwitching] = useState(false);
+
+  useEffect(() => {
+    if (!isMonthDropdownOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        monthDropdownRef.current &&
+        !monthDropdownRef.current.contains(e.target as Node)
+      ) {
+        setIsMonthDropdownOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setIsMonthDropdownOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleEsc);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleEsc);
+    };
+  }, [isMonthDropdownOpen]);
   const [historyChartType, setHistoryChartType] = useState<
     "opening" | "ending" | "stockIn" | "idle" | "pog"
   >("pog");
@@ -366,7 +402,23 @@ const Dashboard = ({
   // State Tab Partner
   const [isLogoutModalOpen, setIsLogoutModalOpen] = useState(false);
   const [isBenchmarkModalOpen, setIsBenchmarkModalOpen] = useState(false);
-  const [benchmarkRunNonce, setBenchmarkRunNonce] = useState(0);
+  const [isLiveStressActive, setIsLiveStressActive] = useState<boolean>(
+    () => getLiveStressState().isActive,
+  );
+
+  useEffect(() => {
+    return subscribeLiveStress((s) => setIsLiveStressActive(s.isActive));
+  }, []);
+
+  useEffect(() => {
+    updateLiveStressDataset({ employees, kiosks, workingData, accessRules });
+  }, [employees, kiosks, workingData, accessRules]);
+
+  useEffect(() => {
+    return () => {
+      stopLiveStress();
+    };
+  }, []);
 
   const userLevel = useMemo(() => {
     if (!userData) return 0;
@@ -537,6 +589,7 @@ const Dashboard = ({
           stock: !!row.stock,
           pog: !!row.pog,
           overview: !!row.overview,
+          analyze: row.analyze !== undefined ? !!row.analyze : true,
           temp: !!row.temp,
           access: !!row.access,
         };
@@ -547,6 +600,7 @@ const Dashboard = ({
           stock: true,
           pog: true,
           overview: cleanPos === "Business Analyst",
+          analyze: true,
           temp: cleanPos === "Business Analyst",
           access: cleanPos === "Business Analyst",
         };
@@ -593,6 +647,7 @@ const Dashboard = ({
           stock: true,
           pog: true,
           overview: false,
+          analyze: true,
           temp: false,
           access: false,
         };
@@ -1732,26 +1787,22 @@ const Dashboard = ({
         return;
       }
 
-      // 2. Optional quick remote fallback ONLY when online (2.5s timeout so weak signal never hangs)
+      // 2. Fallback lookup directly against Firestore /lots & /hybrids (no legacy /api)
       if (typeof navigator !== "undefined" && navigator.onLine) {
-        const ctrl = new AbortController();
-        const abortTimer = setTimeout(() => ctrl.abort(), 2500);
         try {
-          const resp = await customFetch(
-            `${SCRIPT_URL}?action=getLotInfo&lot=${encodeURIComponent(lotNo)}&kiosk=${encodeURIComponent(selectedKiosk)}`,
-            { signal: ctrl.signal },
+          const fsLotInfo = await withTimeout(
+            lookupLotInfoFirestore(lotNo, normalizedSnapshot),
+            5000,
+            "Timeout lookup lot di Firestore",
           );
-          const res = await resp.json();
-          if (!cancelled && res.status === "success" && res.data) {
-            setLotIntel(res.data);
+          if (!cancelled && fsLotInfo) {
+            setLotIntel(fsLotInfo);
             setIsLotNotFound(false);
             setIsLotChecking(false);
             return;
           }
         } catch {
           // Offline / timeout fallback cleanly
-        } finally {
-          clearTimeout(abortTimer);
         }
       }
 
@@ -1766,7 +1817,7 @@ const Dashboard = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [lotNo, selectedKiosk, drSalesData, rawWorkingData]);
+  }, [lotNo, selectedKiosk, drSalesData, rawWorkingData, normalizedSnapshot]);
 
   useEffect(() => {
     const handleClickOutside = (event) => {
@@ -2168,7 +2219,7 @@ const Dashboard = ({
           items: currentKioskItems,
           currentDataset: normalizedSnapshot,
         }),
-        6500,
+        15000,
         "Sinyal lemah (timeout)",
       );
       clearHomeUnsavedDraftsForKiosk(selectedKiosk);
@@ -2191,54 +2242,39 @@ const Dashboard = ({
   const handleConsolidateDatabase = async () => {
     setIsConsolidatingDb(true);
     try {
-      const resp = await customFetch(SCRIPT_URL, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain" },
-        body: JSON.stringify({
-          action: "consolidateDatabase",
-          user: userData.name,
-          targetMonth: selectedConsolidateMonth,
-        }),
-      });
+      const res = await consolidateOpnameMonthFirestore(
+        selectedConsolidateMonth,
+        normalizedSnapshot,
+      );
+      await reloadFromFirestore();
+      setConsolidationSuccessMsg(
+        res.updatedCount > 0
+          ? `Konsolidasi database Firestore berhasil (${res.updatedCount} lot diperbarui)!`
+          : "Tidak ada lot bersaldo prior yang perlu dikonsolidasikan untuk bulan ini.",
+      );
+      setTimeout(() => setConsolidationSuccessMsg(""), 5000);
 
-      const contentType = resp.headers.get("content-type");
-      if (!resp.ok || !contentType || !contentType.includes("application/json")) {
-        throw new Error("Respon server tidak valid. Pastikan backend sudah terkonfigurasi.");
+      const monthNames = [
+        "Januari 2027",
+        "Februari 2027",
+        "Maret 2027",
+        "April 2026",
+        "Mei 2026",
+        "Juni 2026",
+        "Juli 2026",
+        "Agustus 2026",
+        "September 2026",
+        "Oktober 2026",
+        "November 2026",
+        "Desember 2026",
+      ];
+      const targetMonthStr = monthNames[selectedConsolidateMonth];
+      if (targetMonthStr) {
+        setFilterBelowMonth(targetMonthStr);
       }
-
-      const res = await resp.json();
-      if (res.status === "success") {
-        setConsolidationSuccessMsg("Konsolidasi database berhasil disimpan!");
-        setTimeout(() => setConsolidationSuccessMsg(""), 5000);
-        await fetchWorkingData(); // Refresh data lists
-        
-        // Map selectedConsolidateMonth (0-11) to filterBelowMonth (e.g., "Agustus 2026")
-        const monthNames = [
-          "Januari 2027",
-          "Februari 2027",
-          "Maret 2027",
-          "April 2026",
-          "Mei 2026",
-          "Juni 2026",
-          "Juli 2026",
-          "Agustus 2026",
-          "September 2026",
-          "Oktober 2026",
-          "November 2026",
-          "Desember 2026"
-        ];
-        const targetMonthStr = monthNames[selectedConsolidateMonth];
-        if (targetMonthStr) {
-          setFilterBelowMonth(targetMonthStr);
-        }
-      } else {
-        alert(
-          "Gagal melakukan konsolidasi: " + (res.message || "Unknown error"),
-        );
-      }
-    } catch (e) {
-      console.warn("Consolidation fetch failed:", e);
-      alert("Error menghubungi server untuk konsolidasi.");
+    } catch (e: any) {
+      console.warn("Firestore consolidation failed:", e);
+      alert("Gagal melakukan konsolidasi di Firestore: " + (e?.message || "Coba lagi."));
     } finally {
       setIsConsolidatingDb(false);
     }
@@ -2247,33 +2283,13 @@ const Dashboard = ({
   const handleUpdateInputMonth = async (rowNumber: number, targetMonthIdx: number) => {
     setUpdatingRowMonthId(rowNumber);
     try {
-      const resp = await customFetch(SCRIPT_URL, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain" },
-        body: JSON.stringify({
-          action: "updateWorkingRowMonth",
-          rowNumber,
-          targetMonth: targetMonthIdx,
-          user: userData.name,
-        }),
-      });
-
-      const contentType = resp.headers.get("content-type");
-      if (!resp.ok || !contentType || !contentType.includes("application/json")) {
-        throw new Error("Respon server tidak valid.");
-      }
-
-      const res = await resp.json();
-      if (res.status === "success") {
-        setConsolidationSuccessMsg("Bulan berhasil dipindahkan!");
-        setTimeout(() => setConsolidationSuccessMsg(""), 5000);
-        await fetchWorkingData(); // Refresh data from sheet
-      } else {
-        alert("Gagal memindahkan bulan: " + (res.message || "Unknown error"));
-      }
-    } catch (e) {
-      console.warn("Update month failed:", e);
-      alert("Error memindahkan bulan pada server.");
+      await moveOpnameLogMonthFirestore(rowNumber, targetMonthIdx, normalizedSnapshot);
+      await reloadFromFirestore();
+      setConsolidationSuccessMsg("Bulan input berhasil dipindahkan di Firestore!");
+      setTimeout(() => setConsolidationSuccessMsg(""), 5000);
+    } catch (e: any) {
+      console.warn("Update month in Firestore failed:", e);
+      alert("Gagal memindahkan bulan di Firestore: " + (e?.message || "Coba lagi."));
     } finally {
       setUpdatingRowMonthId(null);
     }
@@ -2313,11 +2329,16 @@ const Dashboard = ({
         partnerDocId = toValidDocId(String(id));
       }
       const docId = partnerDocId;
-      const divGroup = String(additionalData.group || userData?.group || "")
-        .toLowerCase()
-        .includes("veg")
-        ? ("Vegetables" as const)
-        : ("Field Corn" as const);
+      const rawPartnerDiv = String(
+        additionalData.group || matchedPartner?.division_group || userData?.group || "",
+      )
+        .trim()
+        .toLowerCase();
+      const divGroup = rawPartnerDiv.includes("fresh")
+        ? ("Fresh Corn" as const)
+        : rawPartnerDiv.includes("veg")
+          ? ("Vegetables" as const)
+          : ("Field Corn" as const);
 
       await upsertPartnerFirestore(
         firebaseUser,
@@ -2404,12 +2425,14 @@ const Dashboard = ({
       const rawDiv = String(updatedFields.group || existingEmp?.division_group || "")
         .trim()
         .toLowerCase();
-      const divGroup: "Field Corn" | "Vegetables" | "All" =
+      const divGroup: "Field Corn" | "Fresh Corn" | "Vegetables" | "All" =
         rawDiv === "all"
           ? "All"
-          : rawDiv.includes("veg")
-            ? "Vegetables"
-            : "Field Corn";
+          : rawDiv.includes("fresh")
+            ? "Fresh Corn"
+            : rawDiv.includes("veg")
+              ? "Vegetables"
+              : "Field Corn";
       const pos = String(updatedFields.position || existingEmp?.position || "Business Solution");
       const roleLevel = Number(updatedFields.level) || existingEmp?.role_level || 1;
       const cleanUsername = String(updatedFields.user || existingEmp?.username || "").trim().toLowerCase();
@@ -2639,12 +2662,9 @@ const Dashboard = ({
       "des",
     ];
     let currentMonthIdx = new Date().getMonth();
-    if (filterBelowMonth && filterBelowMonth !== "All") {
-      const parts = filterBelowMonth.split(" ");
-      const mIdx = INDO_MONTHS.indexOf(parts[0]);
-      if (mIdx !== -1) {
-        currentMonthIdx = mIdx;
-      }
+    const resolvedStatsMonthIdx = resolveMonthIdxFromFilter(filterBelowMonth);
+    if (resolvedStatsMonthIdx !== -1) {
+      currentMonthIdx = resolvedStatsMonthIdx;
     }
     const currentMonthKey = monthKeys[currentMonthIdx];
     const updColName = `upd_${currentMonthKey}`;
@@ -2761,12 +2781,9 @@ const Dashboard = ({
       "des",
     ];
     let currentMonthIdx = new Date().getMonth();
-    if (filterBelowMonth && filterBelowMonth !== "All") {
-      const parts = filterBelowMonth.split(" ");
-      const mIdx = INDO_MONTHS.indexOf(parts[0]);
-      if (mIdx !== -1) {
-        currentMonthIdx = mIdx;
-      }
+    const resolvedVisitedMonthIdx = resolveMonthIdxFromFilter(filterBelowMonth);
+    if (resolvedVisitedMonthIdx !== -1) {
+      currentMonthIdx = resolvedVisitedMonthIdx;
     }
     const currentMonthKey = monthKeys[currentMonthIdx];
     const updColName = `upd_${currentMonthKey}`;
@@ -2956,8 +2973,7 @@ const Dashboard = ({
       let targetPos = -1;
       let targetMonthCol = "";
       if (isSpecificMonth) {
-        const parts = targetMonthFilter.split(" ");
-        const mIdx = INDO_MONTHS.indexOf(parts[0]);
+        const mIdx = resolveMonthIdxFromFilter(targetMonthFilter);
         if (mIdx !== -1) {
           targetMonthCol = monthCols[mIdx];
           targetPos = FISCAL_MONTH_COLS.indexOf(targetMonthCol as any);
@@ -3226,6 +3242,11 @@ const Dashboard = ({
     [buildPogItems, scopedRawWorkingData, filterBelowMonth],
   );
 
+  const allPeriodPogItems = useMemo(
+    () => buildPogItems(scopedRawWorkingData, "All"),
+    [buildPogItems, scopedRawWorkingData],
+  );
+
   // Dynamic filter options based on scoped data
   const filterOptions = useMemo(() => {
     const rawData = scopedRawWorkingData || [];
@@ -3441,7 +3462,7 @@ const Dashboard = ({
       };
     });
 
-    const filteredBase = buildPogItems(scopedRawWorkingData, "All").filter((item) => {
+    const filteredBase = allPeriodPogItems.filter((item) => {
       if (
         filterBelowChannel &&
         filterBelowChannel !== "All" &&
@@ -3556,8 +3577,7 @@ const Dashboard = ({
 
     return monthsSequence.map((cfg) => monthlyMap[cfg.key]);
   }, [
-    buildPogItems,
-    scopedRawWorkingData,
+    allPeriodPogItems,
     FISCAL_MONTH_COLS,
     filterBelowChannel,
     filterBelowMaterial,
@@ -4676,8 +4696,7 @@ const Dashboard = ({
     let targetMonthIdx = new Date().getMonth();
 
     if (isSpecificMonth) {
-      const parts = filterBelowMonth.split(" ");
-      const mIdx = INDO_MONTHS.indexOf(parts[0]);
+      const mIdx = resolveMonthIdxFromFilter(filterBelowMonth);
       if (mIdx !== -1) {
         targetMonthIdx = mIdx;
       }
@@ -6019,47 +6038,66 @@ const Dashboard = ({
     [],
   );
 
+  const resolveShortcutRoleOfEmployee = useCallback(
+    (emp: any): (typeof SHORTCUT_ROLES)[number]["key"] | null => {
+      if (!emp) return null;
+      const posClean = cleanForMatch(emp.position || "");
+      const userClean = cleanForMatch(emp.user || emp.email || "");
+      const lvl = String(emp.level || "").trim();
+
+      if (
+        userClean === "adityahead" ||
+        posClean.includes("businessanalyst") ||
+        posClean === "analyst" ||
+        posClean === "ba" ||
+        posClean.includes("admin") ||
+        posClean.includes("countryhead") ||
+        posClean === "ch"
+      ) {
+        return "Business Analyst";
+      }
+      if (
+        posClean.includes("commerciallead") ||
+        posClean === "cl" ||
+        posClean.includes("vegetablessalesmanager") ||
+        posClean === "vsm" ||
+        (posClean.includes("salesmanager") && !posClean.includes("area")) ||
+        posClean === "sm"
+      ) {
+        return "Commercial Lead";
+      }
+      if (posClean.includes("areasalesmanager") || posClean === "asm") {
+        return "Area Sales Manager";
+      }
+      if (
+        posClean.includes("salesagronomist") ||
+        posClean === "sa" ||
+        posClean.includes("agronomist")
+      ) {
+        return "Sales Agronomist";
+      }
+      if (posClean.includes("businesssolution") || posClean === "bs") {
+        return "Business Solution";
+      }
+
+      if (!posClean) {
+        if (lvl === "5") return "Business Analyst";
+        if (lvl === "4") return "Commercial Lead";
+        if (lvl === "3") return "Area Sales Manager";
+        if (lvl === "2") return "Sales Agronomist";
+        if (lvl === "1") return "Business Solution";
+      }
+      return null;
+    },
+    [],
+  );
+
   const getEmployeesForShortcutRole = useCallback(
     (roleKey: string) => {
       const list = (employees || []).filter((e: any) => {
         const st = String(e.status || "Aktif").toLowerCase();
         if (st.includes("non")) return false;
-        const posClean = cleanForMatch(e.position || "");
-        const userClean = cleanForMatch(e.user || e.email || "");
-        const lvl = String(e.level || "").trim();
-
-        if (roleKey === "Business Analyst") {
-          return (
-            userClean === "adityahead" ||
-            posClean.includes("businessanalyst") ||
-            posClean === "analyst" ||
-            posClean.includes("admin") ||
-            posClean.includes("countryhead") ||
-            lvl === "5"
-          );
-        }
-        if (roleKey === "Commercial Lead") {
-          return (
-            posClean.includes("commerciallead") ||
-            posClean.includes("vegetablessalesmanager") ||
-            (posClean.includes("salesmanager") && !posClean.includes("area")) ||
-            lvl === "4"
-          );
-        }
-        if (roleKey === "Area Sales Manager") {
-          return (
-            posClean.includes("areasalesmanager") ||
-            posClean === "asm" ||
-            lvl === "3"
-          );
-        }
-        if (roleKey === "Sales Agronomist") {
-          return posClean.includes("salesagronomist") || lvl === "2";
-        }
-        if (roleKey === "Business Solution") {
-          return posClean.includes("businesssolution") || lvl === "1";
-        }
-        return false;
+        return resolveShortcutRoleOfEmployee(e) === roleKey;
       });
 
       return [...list].sort((a: any, b: any) => {
@@ -6069,40 +6107,13 @@ const Dashboard = ({
         return String(a.name || "").localeCompare(String(b.name || ""));
       });
     },
-    [employees],
+    [employees, resolveShortcutRoleOfEmployee],
   );
 
   const activeShortcutRole = useMemo(() => {
     if (!userData || userData.isPublic) return null;
-    const posClean = cleanForMatch(userData.position || "");
-    const userClean = cleanForMatch(userData.user || "");
-    if (
-      userClean === "adityahead" ||
-      posClean.includes("businessanalyst") ||
-      posClean === "analyst" ||
-      posClean.includes("admin") ||
-      posClean.includes("countryhead")
-    ) {
-      return "Business Analyst";
-    }
-    if (
-      posClean.includes("commerciallead") ||
-      posClean.includes("vegetablessalesmanager") ||
-      (posClean.includes("salesmanager") && !posClean.includes("area"))
-    ) {
-      return "Commercial Lead";
-    }
-    if (posClean.includes("areasalesmanager") || posClean === "asm") {
-      return "Area Sales Manager";
-    }
-    if (posClean.includes("salesagronomist")) {
-      return "Sales Agronomist";
-    }
-    if (posClean.includes("businesssolution")) {
-      return "Business Solution";
-    }
-    return null;
-  }, [userData]);
+    return resolveShortcutRoleOfEmployee(userData);
+  }, [userData, resolveShortcutRoleOfEmployee]);
 
   const applyShortcutEmployee = useCallback(
     (emp: any, overrideRole?: string) => {
@@ -6173,7 +6184,16 @@ const Dashboard = ({
   }, [setUserData, setFilterBelowTeam]);
 
   const roleEmployeesForSelector = useMemo(() => {
-    if (!activeShortcutRole) return employees || [];
+    if (!activeShortcutRole) {
+      return [...(employees || [])]
+        .filter((e: any) => !String(e.status || "Aktif").toLowerCase().includes("non"))
+        .sort((a: any, b: any) => {
+          const aIsAditya = cleanForMatch(a.user || "") === "adityahead" ? -1 : 0;
+          const bIsAditya = cleanForMatch(b.user || "") === "adityahead" ? -1 : 0;
+          if (aIsAditya !== bIsAditya) return aIsAditya - bIsAditya;
+          return String(a.name || "").localeCompare(String(b.name || ""));
+        });
+    }
     return getEmployeesForShortcutRole(activeShortcutRole);
   }, [activeShortcutRole, getEmployeesForShortcutRole, employees]);
 
@@ -6360,19 +6380,130 @@ const Dashboard = ({
                     <span>Perlu Refresh</span>
                   )}
                 </button>
+                <div className="relative shrink-0" ref={monthDropdownRef}>
+                  <button
+                    type="button"
+                    onClick={() => setIsMonthDropdownOpen((prev) => !prev)}
+                    aria-expanded={isMonthDropdownOpen}
+                    aria-haspopup="listbox"
+                    className={`h-8 px-2.5 gap-1 inline-flex items-center justify-center rounded-lg border text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                      filterBelowMonth && filterBelowMonth !== "All"
+                        ? "bg-white text-[#154be2] border-white shadow-sm"
+                        : "bg-white/20 hover:bg-white/30 border-white/30 text-white"
+                    }`}
+                    title={
+                      filterBelowMonth && filterBelowMonth !== "All"
+                        ? `Filter Bulan Aktif: ${filterBelowMonth}`
+                        : "Pilih Bulan untuk menyesuaikan data seluruh dashboard"
+                    }
+                  >
+                    <span className="material-symbols-outlined text-[15px]">
+                      calendar_month
+                    </span>
+                    <span>
+                      Month:{" "}
+                      {formatShortMonthLabel(filterBelowMonth)}
+                    </span>
+                    <span className="material-symbols-outlined text-[14px] opacity-80">
+                      {isMonthDropdownOpen ? "expand_less" : "expand_more"}
+                    </span>
+                  </button>
+
+                  {isMonthDropdownOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="Pilih Bulan"
+                      className="absolute left-0 lg:left-auto lg:right-0 mt-1.5 w-56 bg-white border border-[#e0e0fa] rounded-2xl shadow-2xl p-1.5 z-[115] text-[#181a2c] max-h-80 overflow-y-auto custom-scrollbar"
+                    >
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={filterBelowMonth === "All"}
+                        onClick={() => {
+                          setFilterBelowMonth("All");
+                          setIsMonthDropdownOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                          filterBelowMonth === "All"
+                            ? "bg-[#eef2ff] text-[#154be2]"
+                            : "text-[#181a2c] hover:bg-[#f6f7ff]"
+                        }`}
+                      >
+                        <span>Semua Bulan</span>
+                        {filterBelowMonth === "All" && (
+                          <span className="material-symbols-outlined text-[15px] text-[#154be2]">
+                            check
+                          </span>
+                        )}
+                      </button>
+                      <div className="my-1 border-t border-[#eff0fc]" />
+                      {(filterOptions?.months || []).map((monthLabel: string) => {
+                        const isActive = filterBelowMonth === monthLabel;
+                        return (
+                          <button
+                            key={monthLabel}
+                            type="button"
+                            role="option"
+                            aria-selected={isActive}
+                            onClick={() => {
+                              setFilterBelowMonth(monthLabel);
+                              setIsMonthDropdownOpen(false);
+                            }}
+                            className={`w-full flex items-center justify-between px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                              isActive
+                                ? "bg-[#eef2ff] text-[#154be2] font-bold"
+                                : "text-[#343852] hover:bg-[#f6f7ff]"
+                            }`}
+                          >
+                            <span>{monthLabel}</span>
+                            {isActive && (
+                              <span className="material-symbols-outlined text-[15px] text-[#154be2]">
+                                check
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
                 <button
                   type="button"
                   onClick={() => {
-                    setBenchmarkRunNonce((n) => n + 1);
-                    setIsBenchmarkModalOpen(true);
+                    if (isLiveStressActive) {
+                      setIsBenchmarkModalOpen(true);
+                      return;
+                    }
+                    startLiveStress({
+                      dataset: { employees, kiosks, workingData, accessRules },
+                      networkMode: "worst_case",
+                      simulatedUsers: 200,
+                    });
+                    startBackgroundBenchmark({
+                      userCount: 200,
+                      networkMode: "worst_case",
+                      employees,
+                      kiosks,
+                      workingData,
+                      accessRules,
+                      includeCrudWriteTest: true,
+                      includeFullCollectionColdRead: true,
+                    });
                   }}
-                  className="h-8 px-2.5 gap-1.5 inline-flex items-center justify-center rounded-lg bg-white/95 hover:bg-white text-[#154be2] border border-white/60 shadow-sm text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
-                  title="Simulasikan 200 user login bersamaan dan ukur performa website, database & CRUD"
+                  className={`h-8 px-2.5 gap-1.5 inline-flex items-center justify-center rounded-lg border shadow-sm text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                    isLiveStressActive
+                      ? "bg-amber-400 hover:bg-amber-300 text-[#181a2c] border-amber-200"
+                      : "bg-white/95 hover:bg-white text-[#154be2] border-white/60"
+                  }`}
+                  title="Simulasi tekanan terburuk: 200 pengguna masuk bersamaan dalam kondisi sinyal jelek sambil mengoperasikan website"
                 >
                   <span className="material-symbols-outlined text-[16px]">
-                    speed
+                    {isLiveStressActive ? "warning" : "speed"}
                   </span>
-                  <span>Simulasi 200 User</span>
+                  <span>
+                    {isLiveStressActive ? "Tekanan 200 User Aktif" : "Simulasi 200 User"}
+                  </span>
                 </button>
                 {!userData?.isPublic && !isAuthorizedFirebase && (
                   <button
@@ -6436,7 +6567,7 @@ const Dashboard = ({
                       @{userData.user} — {userData.name} ({userData.position})
                     </option>
                   )}
-                  {roleEmployeesForSelector.length > 0 && (
+                  {roleEmployeesForSelector.length > 0 ? (
                     <optgroup
                       label={
                         activeShortcutRole
@@ -6454,30 +6585,14 @@ const Dashboard = ({
                         );
                       })}
                     </optgroup>
+                  ) : (
+                    activeShortcutRole &&
+                    !activeUserSelectValue.startsWith("__FALLBACK__") && (
+                      <option value="" disabled>
+                        Tidak ada User ID aktif untuk role {activeShortcutRole}
+                      </option>
+                    )
                   )}
-                  {activeShortcutRole &&
-                    (employees || []).length > roleEmployeesForSelector.length && (
-                      <optgroup label="User ID Lainnya">
-                        {(employees || [])
-                          .filter(
-                            (emp: any) =>
-                              !roleEmployeesForSelector.some(
-                                (r: any) =>
-                                  String(r.doc_id || r.user || r.name) ===
-                                  String(emp.doc_id || emp.user || emp.name),
-                              ),
-                          )
-                          .map((emp: any) => {
-                            const val = String(emp.doc_id || emp.user || emp.name);
-                            const uname = emp.user || emp.email || "-";
-                            return (
-                              <option key={`all-${val}`} value={val}>
-                                @{uname} — {emp.name} ({emp.position})
-                              </option>
-                            );
-                          })}
-                      </optgroup>
-                    )}
                 </select>
               </div>
             </div>
@@ -6683,7 +6798,8 @@ const Dashboard = ({
             setManualExpDate={setManualExpDate}
             materialsList={allMaterialsList}
             handleAddLocal={handleAddLocal}
-            workingData={scopedWorkingData}
+            workingData={dynamicWorkingData}
+            filterBelowMonth={filterBelowMonth}
             editModal={editModal}
             setEditModal={setEditModal}
             deleteModal={deleteModal}
@@ -6808,6 +6924,28 @@ const Dashboard = ({
           />
         )}
 
+        {activeTab === "analyze" && (
+          <AnalyzeTab
+            allPeriodPogItems={allPeriodPogItems}
+            pogDataProcessed={pogDataProcessed}
+            scopedRawWorkingData={scopedRawWorkingData}
+            myKiosks={myKiosks}
+            allKiosks={allKiosks}
+            isBusinessAnalyst={isBusinessAnalyst}
+            teamMembers={teamMembers}
+            teamStats={teamStats}
+            teamPositions={teamPositions}
+            teamAreas={teamAreas}
+            teamProvinces={teamProvinces}
+            employees={activeEmployees}
+            filterBelowMonth={filterBelowMonth}
+            filterBelowCrop={filterBelowCrop}
+            setFilterBelowCrop={setFilterBelowCrop}
+            overviewUseMt={overviewUseMt}
+            onSelectPartnerForInput={handleChannelClick}
+          />
+        )}
+
         {activeTab === "access" && (
           <AccessTab
             allPositionsList={allPositionsList}
@@ -6880,10 +7018,13 @@ const Dashboard = ({
         onConfirm={onLogout}
       />
 
+      <LiveStressFloatingBar
+        onOpenReportModal={() => setIsBenchmarkModalOpen(true)}
+      />
+
       <LoadBenchmarkModal
         isOpen={isBenchmarkModalOpen}
         onClose={() => setIsBenchmarkModalOpen(false)}
-        runNonce={benchmarkRunNonce}
         employees={employees}
         kiosks={kiosks}
         workingData={workingData}

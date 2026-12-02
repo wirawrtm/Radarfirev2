@@ -1,13 +1,18 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { AdvantaLogo } from "./AdvantaLogo";
-import { SCRIPT_URL, DEFAULT_ACCESS_RULES } from "./utils/constants";
-import { customFetch } from "./utils/api";
+import { DEFAULT_ACCESS_RULES } from "./utils/constants";
 import { cleanForMatch } from "./utils/formatters";
 import { getResolvedRole } from "./utils/hierarchy";
 import { Login } from "./components/auth/Login";
 import Dashboard from "./components/Dashboard";
 import { useFirebase } from "./contexts/FirebaseContext";
-import { BOOTSTRAPPED_ADMIN_EMAIL, isBootstrappedAdminEmail } from "./firebase";
+import { fetchAllFirestoreData } from "./services/firestoreDb";
+import { hydrateDashboardFromNormalized } from "./utils/firestoreNormalization";
+import {
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  BOOTSTRAPPED_ADMIN_EMAILS,
+  isBootstrappedAdminEmail,
+} from "./firebase";
 
 const PUBLIC_VIEWER_SESSION = {
   name: "RADAR User",
@@ -29,6 +34,8 @@ export default function App() {
     isAuthReady,
     isAuthorizedFirebase,
     isFirestoreConnected,
+    firestoreDataset,
+    firestoreAccessRules,
     disconnectGoogle,
   } = useFirebase();
   const [showAdminLoginModal, setShowAdminLoginModal] = useState(false);
@@ -130,6 +137,7 @@ export default function App() {
         stock: true,
         pog: true,
         overview: true,
+        analyze: true,
         temp: true,
         access: true,
       };
@@ -155,6 +163,7 @@ export default function App() {
         stock: rules.stock ?? true,
         pog: rules.pog ?? true,
         overview: rules.overview ?? true,
+        analyze: rules.analyze ?? true,
         temp: rules.temp ?? true,
         access: rules.access ?? true,
       };
@@ -165,6 +174,7 @@ export default function App() {
       stock: true,
       pog: true,
       overview: true,
+      analyze: true,
       temp: true,
       access: true,
     };
@@ -175,6 +185,7 @@ export default function App() {
   const hasStockTab = userData ? !!tabPermissions.stock : false;
   const hasPogTab = userData ? !!tabPermissions.pog : false;
   const hasOverviewTab = userData ? !!tabPermissions.overview : false;
+  const hasAnalyzeTab = userData ? !!tabPermissions.analyze : false;
   const hasTempTab = userData ? !!tabPermissions.temp : false;
   const hasAccessTab = userData
     ? !!tabPermissions.access || isSoleAdmin
@@ -188,11 +199,13 @@ export default function App() {
       (activeTab === "pog" && !hasPogTab) ||
       (activeTab === "temp" && !hasTempTab) ||
       (activeTab === "overview" && !hasOverviewTab) ||
+      (activeTab === "analyze" && !hasAnalyzeTab) ||
       (activeTab === "access" && !hasAccessTab))
   ) {
     let fallback = "";
     if (hasHomeTab) fallback = "home";
     else if (hasOverviewTab) fallback = "overview";
+    else if (hasAnalyzeTab) fallback = "analyze";
     else if (hasPartnerTab) fallback = "partner";
     else if (hasStockTab) fallback = "summary";
     else if (hasPogTab) fallback = "pog";
@@ -213,10 +226,12 @@ export default function App() {
         (!hasPogTab && activeTab === "pog") ||
         (!hasTempTab && activeTab === "temp") ||
         (!hasOverviewTab && activeTab === "overview") ||
+        (!hasAnalyzeTab && activeTab === "analyze") ||
         (!hasAccessTab && activeTab === "access"))
     ) {
       if (hasHomeTab) setActiveTab("home");
       else if (hasOverviewTab) setActiveTab("overview");
+      else if (hasAnalyzeTab) setActiveTab("analyze");
       else if (hasPartnerTab) setActiveTab("partner");
       else if (hasStockTab) setActiveTab("summary");
       else if (hasPogTab) setActiveTab("pog");
@@ -232,71 +247,70 @@ export default function App() {
     hasPogTab,
     hasTempTab,
     hasOverviewTab,
+    hasAnalyzeTab,
     hasAccessTab,
   ]);
 
   const handleUserLogin = async (userVal: string, passVal: string) => {
     try {
-      const res = await customFetch(
-        `${SCRIPT_URL}?action=getUserProfile&user=${encodeURIComponent(userVal)}`,
-      );
-      const data = await res.json();
-      if (data.status === "success" && data.data) {
-        const profile = { ...data.data };
-        const dbPassword = String(profile.password || "").trim();
-        if (String(passVal || "").trim() !== dbPassword) {
-          return { success: false, error: "Password salah." };
-        }
-
-        const isBA =
-          cleanForMatch(userVal) === "adityawiratama" ||
-          cleanForMatch(userVal) === "aditya" ||
-          cleanForMatch(profile.name || "") === "adityawiratama" ||
-          cleanForMatch(profile.name || "") === "aditya" ||
-          cleanForMatch(profile.user || "") === "aditya" ||
-          cleanForMatch(profile.user || "") === "adityawiratama";
-
-        if (isBA) {
-          profile.position = "Business Analyst";
-        } else {
-          profile.position = getResolvedRole(profile.position);
-        }
-
-        try {
-          const rulesRes = await customFetch(
-            `${SCRIPT_URL}?action=getAccessRules`,
-          );
-          const rulesData = await rulesRes.json();
-          if (
-            rulesData.status === "success" &&
-            rulesData.data &&
-            Object.keys(rulesData.data).length > 0
-          ) {
-            setAccessRules(rulesData.data);
-            try {
-              localStorage.setItem(
-                "appAccessRules",
-                JSON.stringify(rulesData.data),
-              );
-            } catch (e) {
-              console.error("Failed to save appAccessRules on login", e);
-            }
-          }
-        } catch (e) {
-          console.warn("Failed to pre-fetch access rules during login:", e);
-        }
-
-        handleLoginState(profile);
-        return { success: true };
-      } else {
-        return {
-          success: false,
-          error: data.message || "Username tidak ditemukan.",
-        };
+      const cleanUser = cleanForMatch(userVal);
+      if (!cleanUser) {
+        return { success: false, error: "Username wajib diisi." };
       }
+
+      let activeDataset = firestoreDataset;
+      let activeRules = firestoreAccessRules;
+      if (!activeDataset || activeDataset.employees.length === 0) {
+        const fsData = await fetchAllFirestoreData(firebaseUser);
+        activeDataset = fsData.dataset;
+        if (fsData.accessRules && Object.keys(fsData.accessRules).length > 0) {
+          activeRules = fsData.accessRules;
+        }
+      }
+
+      const hydrated = hydrateDashboardFromNormalized(activeDataset);
+      const matchedEmp = hydrated.employees.find(
+        (e: any) =>
+          cleanForMatch(e.user) === cleanUser ||
+          cleanForMatch(e.name) === cleanUser ||
+          cleanForMatch(e.doc_id) === cleanUser,
+      );
+
+      if (!matchedEmp) {
+        return { success: false, error: "Username tidak ditemukan di Firestore." };
+      }
+
+      const dbPassword = String(matchedEmp.password || "123").trim();
+      if (String(passVal || "").trim() !== dbPassword) {
+        return { success: false, error: "Password salah." };
+      }
+
+      const profile: any = { ...matchedEmp };
+      const isBA =
+        cleanUser === "adityawiratama" ||
+        cleanUser === "aditya" ||
+        cleanUser === "adityahead" ||
+        cleanForMatch(profile.name || "") === "adityawiratama" ||
+        cleanForMatch(profile.user || "") === "adityahead";
+
+      profile.position = isBA
+        ? "Business Analyst"
+        : getResolvedRole(profile.position);
+
+      if (activeRules && Object.keys(activeRules).length > 0) {
+        setAccessRules(activeRules);
+        try {
+          localStorage.setItem("appAccessRules", JSON.stringify(activeRules));
+        } catch (e) {
+          console.error("Failed to save appAccessRules on login", e);
+        }
+      }
+
+      handleLoginState(profile);
+      return { success: true };
     } catch (e) {
-      console.warn("Login call error:", e);
-      return { success: false, error: "Terjadi kesalahan jaringan." };
+      console.warn("Firestore login error:", e);
+      return { success: false, error: "Gagal mengambil profil karyawan dari Firestore." };
     }
   };
 
@@ -457,6 +471,28 @@ export default function App() {
             </button>
           )}
 
+          {hasAnalyzeTab && (
+            <button
+              onClick={() => setActiveTab("analyze")}
+              className={`flex items-center justify-center lg:justify-start gap-3 h-13 rounded-xl transition-all ${
+                activeTab === "analyze"
+                  ? "bg-[#154be2]/15 text-[#154be2] shadow-[0_4px_12px_rgba(21,75,226,0.12)] ring-1 ring-[#154be2]/15 font-bold"
+                  : "text-[#8E94B7] hover:bg-white/40 hover:text-[#181a2c]"
+              }`}
+            >
+              <span
+                className={`material-symbols-outlined ml-0 lg:ml-4 ${activeTab === "analyze" ? "font-normal" : ""}`}
+              >
+                query_stats
+              </span>
+              <span
+                className={`font-semibold text-xs hidden ${isSidebarExpanded ? "lg:block" : ""}`}
+              >
+                Analyze
+              </span>
+            </button>
+          )}
+
           {hasPartnerTab && (
             <button
               onClick={() => setActiveTab("partner")}
@@ -581,14 +617,14 @@ export default function App() {
               <span
                 className={`font-semibold text-xs hidden truncate ${isSidebarExpanded ? "lg:block" : ""}`}
               >
-                Keluar ({BOOTSTRAPPED_ADMIN_EMAIL.split("@")[0]})
+                Keluar ({String(firebaseUser?.email || BOOTSTRAPPED_ADMIN_EMAIL).split("@")[0]})
               </span>
             </button>
           ) : (
             <button
               type="button"
               onClick={() => setShowAdminLoginModal(true)}
-              title={`Hubungkan Firebase Admin (${BOOTSTRAPPED_ADMIN_EMAIL})`}
+              title={`Login admin opsional (${BOOTSTRAPPED_ADMIN_EMAILS.join(" / ")})`}
               className="flex items-center justify-center lg:justify-start gap-3 h-12 w-full rounded-xl text-emerald-700 bg-emerald-50/80 hover:bg-emerald-100/80 border border-emerald-200/70 transition-colors cursor-pointer"
             >
               <span className="material-symbols-outlined ml-0 lg:ml-4 text-[19px]">
@@ -651,11 +687,11 @@ export default function App() {
             </span>
           </button>
 
-          <div className="flex flex-row items-center justify-around h-13 px-2">
+          <div className="flex flex-row items-center justify-around h-13 px-1.5">
             {hasOverviewTab && (
               <button
                 onClick={() => setActiveTab("overview")}
-                className={`flex flex-col items-center justify-center h-11 px-2.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "overview"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -666,8 +702,28 @@ export default function App() {
                 >
                   analytics
                 </span>
-                <span className="text-[7.5px] font-bold uppercase tracking-wider leading-none mt-0.5">
+                <span className="text-[7px] font-bold uppercase tracking-wider leading-none mt-0.5">
                   Overview
+                </span>
+              </button>
+            )}
+
+            {hasAnalyzeTab && (
+              <button
+                onClick={() => setActiveTab("analyze")}
+                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
+                  activeTab === "analyze"
+                    ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
+                    : "text-[#8E94B7] hover:text-[#181a2c]"
+                }`}
+              >
+                <span
+                  className={`material-symbols-outlined text-[18px] leading-tight ${activeTab === "analyze" ? "font-semibold" : ""}`}
+                >
+                  query_stats
+                </span>
+                <span className="text-[7px] font-bold uppercase tracking-wider leading-none mt-0.5">
+                  Analyze
                 </span>
               </button>
             )}
@@ -675,7 +731,7 @@ export default function App() {
             {hasPartnerTab && (
               <button
                 onClick={() => setActiveTab("partner")}
-                className={`flex flex-col items-center justify-center h-11 px-2.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "partner"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -686,7 +742,7 @@ export default function App() {
                 >
                   handshake
                 </span>
-                <span className="text-[7.5px] font-bold uppercase tracking-wider leading-none mt-0.5">
+                <span className="text-[7px] font-bold uppercase tracking-wider leading-none mt-0.5">
                   Partner
                 </span>
               </button>
@@ -695,7 +751,7 @@ export default function App() {
             {hasStockTab && (
               <button
                 onClick={() => setActiveTab("summary")}
-                className={`flex flex-col items-center justify-center h-11 px-2.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "summary"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -706,7 +762,7 @@ export default function App() {
                 >
                   donut_large
                 </span>
-                <span className="text-[7.5px] font-bold uppercase tracking-wider leading-none mt-0.5">
+                <span className="text-[7px] font-bold uppercase tracking-wider leading-none mt-0.5">
                   Stock
                 </span>
               </button>
@@ -715,7 +771,7 @@ export default function App() {
             {hasPogTab && (
               <button
                 onClick={() => setActiveTab("pog")}
-                className={`flex flex-col items-center justify-center h-11 px-2.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "pog"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -726,7 +782,7 @@ export default function App() {
                 >
                   trending_up
                 </span>
-                <span className="text-[7.5px] font-bold uppercase tracking-wider leading-none mt-0.5">
+                <span className="text-[7px] font-bold uppercase tracking-wider leading-none mt-0.5">
                   POG
                 </span>
               </button>
@@ -735,7 +791,7 @@ export default function App() {
             {hasTempTab && (
               <button
                 onClick={() => setActiveTab("temp")}
-                className={`flex flex-col items-center justify-center h-11 px-2.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "temp"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -746,7 +802,7 @@ export default function App() {
                 >
                   database
                 </span>
-                <span className="text-[7.5px] font-bold uppercase tracking-wider leading-none mt-0.5">
+                <span className="text-[7px] font-bold uppercase tracking-wider leading-none mt-0.5">
                   Database
                 </span>
               </button>
@@ -755,7 +811,7 @@ export default function App() {
             {hasAccessTab && (
               <button
                 onClick={() => setActiveTab("access")}
-                className={`flex flex-col items-center justify-center h-11 px-2.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "access"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -766,7 +822,7 @@ export default function App() {
                 >
                   admin_panel_settings
                 </span>
-                <span className="text-[7.5px] font-bold uppercase tracking-wider leading-none mt-0.5">
+                <span className="text-[7px] font-bold uppercase tracking-wider leading-none mt-0.5">
                   Access
                 </span>
               </button>

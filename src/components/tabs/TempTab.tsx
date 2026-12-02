@@ -26,6 +26,7 @@ import {
   bulkUpdateHybridsFirestore,
   bulkUpdateOpnameLogsFirestore,
   bulkUpdatePartnersFirestore,
+  carryoverOpnameLogsMonthFirestore,
   saveUploadedDrToFirestore,
 } from "../../services/firestoreDb";
 import firestoreRulesText from "../../../firestore.rules?raw";
@@ -2499,6 +2500,162 @@ export const TempTab: React.FC<TempTabProps> = ({
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
   const [pasteModalText, setPasteModalText] = useState("");
 
+  type FiscalMonthKey = (typeof FISCAL_MONTH_COLS)[number]["key"];
+  const defaultCarryoverMonths = useMemo<{
+    source: FiscalMonthKey;
+    target: FiscalMonthKey;
+  }>(() => {
+    const currCalIdx = new Date().getMonth();
+    const currFiscalPos = FISCAL_MONTH_COLS.findIndex((m) => m.mIdx === currCalIdx);
+    const targetIdx = currFiscalPos > 0 ? currFiscalPos : 1;
+    const sourceIdx = Math.max(0, targetIdx - 1);
+    return {
+      source: FISCAL_MONTH_COLS[sourceIdx].key,
+      target: FISCAL_MONTH_COLS[targetIdx].key,
+    };
+  }, []);
+  const [carryoverModalOpen, setCarryoverModalOpen] = useState(false);
+  const [carryoverSourceMonth, setCarryoverSourceMonth] = useState<FiscalMonthKey>(
+    defaultCarryoverMonths.source,
+  );
+  const [carryoverTargetMonth, setCarryoverTargetMonth] = useState<FiscalMonthKey>(
+    defaultCarryoverMonths.target,
+  );
+  const [carryoverScope, setCarryoverScope] = useState<"scoped" | "filtered">("scoped");
+  const [isCarryingOver, setIsCarryingOver] = useState(false);
+  const [carryoverError, setCarryoverError] = useState<string | null>(null);
+
+  const carryoverPreview = useMemo(() => {
+    const baseRows = carryoverScope === "filtered" ? filteredLogs : scopedLogsBase;
+    const eligibleItems: Array<{ doc_id: string; idleKg: number }> = [];
+    const sampleRows: Array<{
+      doc_id: string;
+      lot_no: string;
+      partner_name: string;
+      idleKg: number;
+    }> = [];
+    let totalIdleKg = 0;
+    let skippedExistingCount = 0;
+    let skippedSalesCount = 0;
+    let skippedAdminCount = 0;
+    let skippedZeroCount = 0;
+
+    if (carryoverSourceMonth === carryoverTargetMonth) {
+      return {
+        totalRows: baseRows.length,
+        eligibleItems,
+        sampleRows,
+        totalIdleKg,
+        skippedExistingCount,
+        skippedSalesCount,
+        skippedAdminCount,
+        skippedZeroCount,
+      };
+    }
+
+    baseRows.forEach((row: any) => {
+      const srcCell = row[carryoverSourceMonth];
+      const tgtCell = row[carryoverTargetMonth];
+      const srcIdle = srcCell ? Number(srcCell.idle) || 0 : 0;
+
+      if (tgtCell) {
+        skippedExistingCount += 1;
+        if (normalizeOpnameUpdatedBy(tgtCell.updated_by) === "sales") {
+          skippedSalesCount += 1;
+        } else {
+          skippedAdminCount += 1;
+        }
+        return;
+      }
+
+      if (!srcCell || srcIdle <= 0) {
+        skippedZeroCount += 1;
+        return;
+      }
+
+      const docId = String(row.doc_id || row._key || "").trim();
+      if (!docId) return;
+
+      eligibleItems.push({ doc_id: docId, idleKg: srcIdle });
+      totalIdleKg += srcIdle;
+      if (sampleRows.length < 5) {
+        sampleRows.push({
+          doc_id: docId,
+          lot_no: String(row.lot_no || "-"),
+          partner_name: String(
+            row.partner_name ||
+              (row.partner_id ? partnerById.get(row.partner_id)?.partner_name : "") ||
+              "-",
+          ),
+          idleKg: srcIdle,
+        });
+      }
+    });
+
+    return {
+      totalRows: baseRows.length,
+      eligibleItems,
+      sampleRows,
+      totalIdleKg,
+      skippedExistingCount,
+      skippedSalesCount,
+      skippedAdminCount,
+      skippedZeroCount,
+    };
+  }, [
+    carryoverScope,
+    filteredLogs,
+    scopedLogsBase,
+    carryoverSourceMonth,
+    carryoverTargetMonth,
+    partnerById,
+  ]);
+
+  const handleOpenCarryoverModal = useCallback(() => {
+    setCarryoverError(null);
+    setCarryoverSourceMonth(defaultCarryoverMonths.source);
+    setCarryoverTargetMonth(defaultCarryoverMonths.target);
+    setCarryoverScope("scoped");
+    setCarryoverModalOpen(true);
+  }, [defaultCarryoverMonths]);
+
+  const handleConfirmCarryover = useCallback(async () => {
+    if (
+      isCarryingOver ||
+      carryoverSourceMonth === carryoverTargetMonth ||
+      carryoverPreview.eligibleItems.length === 0
+    ) {
+      return;
+    }
+
+    setIsCarryingOver(true);
+    setCarryoverError(null);
+    try {
+      const updatedCount = await carryoverOpnameLogsMonthFirestore(
+        carryoverPreview.eligibleItems,
+        carryoverTargetMonth,
+      );
+      await reloadFromFirestore();
+      setCarryoverModalOpen(false);
+      showToast(
+        `Berhasil menyalin ${updatedCount} lot (${carryoverPreview.totalIdleKg.toLocaleString("id-ID")} Kg) dari ${carryoverSourceMonth.toUpperCase()} ke ${carryoverTargetMonth.toUpperCase()} (updated_by: admin).`,
+      );
+    } catch (err: any) {
+      setCarryoverError(
+        err?.message || "Gagal menyalin saldo bulan sebelumnya ke Firestore.",
+      );
+    } finally {
+      setIsCarryingOver(false);
+    }
+  }, [
+    isCarryingOver,
+    carryoverSourceMonth,
+    carryoverTargetMonth,
+    carryoverPreview,
+    reloadFromFirestore,
+    showToast,
+  ]);
+
   const buildEditRowDraft = useCallback((colKey: CollectionKey, row: any) => {
     if (colKey === "opname_logs") {
       const months: Record<string, { in: string; idle: string; pog: string; updated_by: OpnameUpdatedBy }> = {};
@@ -4168,102 +4325,116 @@ export const TempTab: React.FC<TempTabProps> = ({
             </div>
           )}
 
+          {/* Sub-bar Arsitektur: 1 Tabel Gabungan vs Filter Metrik + Aksi Edit Massal */}
+          {activeCollection === "opname_logs" && (
+            <div className="px-4 py-3.5 bg-[#f4f2ff]/45 border-b border-[#e0e0fa] flex flex-col gap-3">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <p className="min-w-0 flex-1 text-xs text-[#434655] leading-relaxed">
+                  <span className="font-bold text-[#181a2c]">
+                    1 Tabel Gabungan (FY2026 · Apr → Mar):
+                  </span>{" "}
+                  Partner, Lot, SKU &amp; Checker (khusus{" "}
+                  <span className="font-semibold text-[#181a2c]">Sales Agronomist</span>) terhubung
+                  ke tabel referensi.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={scopedLogsBase.length === 0}
+                    onClick={handleOpenCarryoverModal}
+                    className="h-8 px-3 rounded-lg bg-violet-50 border border-violet-300 hover:bg-violet-100 text-violet-800 font-mono text-[11px] font-bold whitespace-nowrap cursor-pointer disabled:opacity-40 flex items-center gap-1.5"
+                    title="Salin saldo idle bulan sebelumnya ke bulan berikutnya (updated_by: admin)"
+                  >
+                    <span className="material-symbols-outlined text-[14px]">content_copy</span>
+                    Salin Saldo Bulan
+                  </button>
+                  <button
+                    type="button"
+                    disabled={paginatedLogs.length === 0}
+                    onClick={() => handleStartEditRows("opname_logs", paginatedLogs)}
+                    className="h-8 px-3 rounded-lg bg-white border border-indigo-300 hover:bg-indigo-50 text-primary font-mono text-[11px] font-bold whitespace-nowrap cursor-pointer disabled:opacity-40 flex items-center gap-1.5"
+                    title="Masuk mode edit untuk seluruh baris di halaman ini"
+                  >
+                    <span className="material-symbols-outlined text-[14px]">edit_note</span>
+                    Edit Halaman ({paginatedLogs.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={filteredLogs.length === 0}
+                    onClick={() => handleStartEditRows("opname_logs", filteredLogs)}
+                    className="h-8 px-3 rounded-lg bg-[#154be2] hover:bg-[#154be2]/90 text-white font-mono text-[11px] font-bold whitespace-nowrap cursor-pointer disabled:opacity-40 flex items-center gap-1.5 shadow-2xs"
+                    title="Edit seluruh data opname_logs yang tampil saat ini"
+                  >
+                    <span className="material-symbols-outlined text-[14px]">edit</span>
+                    Edit Seluruh Data ({filteredLogs.length})
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1 bg-white p-1 rounded-xl border border-[#e0e0fa] w-fit max-w-full">
+                <button
+                  type="button"
+                  onClick={() => setOpnameMetricView("combined")}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                    opnameMetricView === "combined"
+                      ? "bg-[#181a2c] text-white shadow-2xs"
+                      : "text-[#434655] hover:bg-[#f4f2ff]"
+                  }`}
+                >
+                  Semua (IN · IDLE · POG)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpnameMetricView("in")}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                    opnameMetricView === "in"
+                      ? "bg-blue-600 text-white shadow-2xs"
+                      : "text-blue-700 hover:bg-blue-50"
+                  }`}
+                >
+                  Hanya IN
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpnameMetricView("idle")}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                    opnameMetricView === "idle"
+                      ? "bg-amber-600 text-white shadow-2xs"
+                      : "text-amber-700 hover:bg-amber-50"
+                  }`}
+                >
+                  Hanya IDLE
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpnameMetricView("pog")}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                    opnameMetricView === "pog"
+                      ? "bg-emerald-600 text-white shadow-2xs"
+                      : "text-emerald-700 hover:bg-emerald-50"
+                  }`}
+                >
+                  Hanya POG
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpnameMetricView("updated_by")}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                    opnameMetricView === "updated_by"
+                      ? "bg-violet-600 text-white shadow-2xs"
+                      : "text-violet-700 hover:bg-violet-50"
+                  }`}
+                >
+                  Admin / Sales
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             {/* 1. opname_logs (Header Per Bulan: April -> Maret dengan IN, IDLE, POG) */}
             {activeCollection === "opname_logs" && (
               <div>
-                {/* Sub-bar Arsitektur: 1 Tabel Gabungan vs Filter Metrik + Aksi Edit Massal */}
-                <div className="sticky left-0 px-4 py-3.5 bg-[#f4f2ff]/45 border-b border-[#e0e0fa] flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
-                  <div className="min-w-0 flex-1 text-xs text-[#434655] leading-relaxed">
-                    <span className="font-bold text-[#181a2c]">
-                      1 Tabel Gabungan (FY2026 · Apr → Mar):
-                    </span>{" "}
-                    Partner, Lot, SKU &amp; Checker (khusus{" "}
-                    <span className="font-semibold text-[#181a2c]">Sales Agronomist</span>) terhubung
-                    ke tabel referensi.
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={paginatedLogs.length === 0}
-                        onClick={() => handleStartEditRows("opname_logs", paginatedLogs)}
-                        className="h-8 px-2.5 rounded-lg bg-white border border-indigo-300 hover:bg-indigo-50 text-primary font-mono text-[11px] font-bold whitespace-nowrap cursor-pointer disabled:opacity-40 flex items-center gap-1"
-                        title="Masuk mode edit untuk seluruh baris di halaman ini"
-                      >
-                        <span className="material-symbols-outlined text-[14px]">edit_note</span>
-                        Edit Halaman ({paginatedLogs.length})
-                      </button>
-                      <button
-                        type="button"
-                        disabled={filteredLogs.length === 0}
-                        onClick={() => handleStartEditRows("opname_logs", filteredLogs)}
-                        className="h-8 px-2.5 rounded-lg bg-[#154be2] hover:bg-[#154be2]/90 text-white font-mono text-[11px] font-bold whitespace-nowrap cursor-pointer disabled:opacity-40 flex items-center gap-1 shadow-2xs"
-                        title="Edit seluruh data opname_logs yang tampil saat ini"
-                      >
-                        <span className="material-symbols-outlined text-[14px]">edit</span>
-                        Edit Seluruh Data ({filteredLogs.length})
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1 bg-white p-1 rounded-xl border border-[#e0e0fa]">
-                      <button
-                        type="button"
-                        onClick={() => setOpnameMetricView("combined")}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
-                          opnameMetricView === "combined"
-                            ? "bg-[#181a2c] text-white shadow-2xs"
-                            : "text-[#434655] hover:bg-[#f4f2ff]"
-                        }`}
-                      >
-                        Semua (IN · IDLE · POG)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setOpnameMetricView("in")}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
-                          opnameMetricView === "in"
-                            ? "bg-blue-600 text-white shadow-2xs"
-                            : "text-blue-700 hover:bg-blue-50"
-                        }`}
-                      >
-                        Hanya IN
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setOpnameMetricView("idle")}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
-                          opnameMetricView === "idle"
-                            ? "bg-amber-600 text-white shadow-2xs"
-                            : "text-amber-700 hover:bg-amber-50"
-                        }`}
-                      >
-                        Hanya IDLE
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setOpnameMetricView("pog")}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
-                          opnameMetricView === "pog"
-                            ? "bg-emerald-600 text-white shadow-2xs"
-                            : "text-emerald-700 hover:bg-emerald-50"
-                        }`}
-                      >
-                        Hanya POG
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setOpnameMetricView("updated_by")}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
-                          opnameMetricView === "updated_by"
-                            ? "bg-violet-600 text-white shadow-2xs"
-                            : "text-violet-700 hover:bg-violet-50"
-                        }`}
-                      >
-                        Admin / Sales
-                      </button>
-                    </div>
-                  </div>
-                </div>
 
                 <table className="w-full text-left border-collapse font-mono text-xs">
                   <thead>
@@ -6853,6 +7024,238 @@ export const TempTab: React.FC<TempTabProps> = ({
                 >
                   <span className="material-symbols-outlined text-[15px]">playlist_add_check</span>
                   Masukkan ke Baris Tabel
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {carryoverModalOpen && (
+        <div className="fixed inset-0 z-[105] flex items-center justify-center bg-[#181a2c]/45 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="w-full max-w-xl rounded-2xl bg-white border border-[#e0e0fa] shadow-2xl overflow-hidden my-auto">
+            <div className="px-5 py-4 bg-violet-50/90 border-b border-violet-200 flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="material-symbols-outlined text-violet-700 text-[20px] shrink-0">
+                  content_copy
+                </span>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-[#181a2c]">
+                    Salin Saldo Bulan Sebelumnya (Carryover Admin)
+                  </h3>
+                  <p className="text-[11px] text-violet-800">
+                    Menyalin saldo <strong>IDLE &gt; 0</strong> ke bulan tujuan dengan{" "}
+                    <code>in: 0</code>, <code>pog: 0</code>, dan{" "}
+                    <code>updated_by: admin</code>.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isCarryingOver}
+                onClick={() => setCarryoverModalOpen(false)}
+                className="text-[#747687] hover:text-[#181a2c] text-sm font-bold cursor-pointer px-2 py-1 disabled:opacity-40"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-wide text-[#434655] mb-1">
+                    Bulan Sumber (Saldo Diambil)
+                  </label>
+                  <select
+                    value={carryoverSourceMonth}
+                    disabled={isCarryingOver}
+                    onChange={(e) => {
+                      setCarryoverError(null);
+                      setCarryoverSourceMonth(e.target.value as FiscalMonthKey);
+                    }}
+                    className="h-9 w-full rounded-xl border border-[#d6d8f5] bg-[#fafbff] px-3 font-mono text-xs font-bold text-[#181a2c] outline-none focus:border-violet-600 cursor-pointer"
+                  >
+                    {FISCAL_MONTH_COLS.map((m) => (
+                      <option key={m.key} value={m.key}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-wide text-[#434655] mb-1">
+                    Bulan Tujuan (Diisi Admin)
+                  </label>
+                  <select
+                    value={carryoverTargetMonth}
+                    disabled={isCarryingOver}
+                    onChange={(e) => {
+                      const nextTarget = e.target.value as FiscalMonthKey;
+                      setCarryoverError(null);
+                      setCarryoverTargetMonth(nextTarget);
+                      const targetIdx = FISCAL_MONTH_COLS.findIndex(
+                        (m) => m.key === nextTarget,
+                      );
+                      if (targetIdx > 0) {
+                        setCarryoverSourceMonth(FISCAL_MONTH_COLS[targetIdx - 1].key);
+                      }
+                    }}
+                    className="h-9 w-full rounded-xl border border-violet-300 bg-violet-50/50 px-3 font-mono text-xs font-bold text-violet-900 outline-none focus:border-violet-600 cursor-pointer"
+                  >
+                    {FISCAL_MONTH_COLS.map((m) => (
+                      <option key={m.key} value={m.key}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {filteredLogs.length !== scopedLogsBase.length && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#f9f8ff] border border-[#e0e0fa] px-3 py-2">
+                  <span className="text-[11px] font-semibold text-[#434655]">
+                    Cakupan Data:
+                  </span>
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={isCarryingOver}
+                      onClick={() => setCarryoverScope("scoped")}
+                      className={`px-2.5 py-1 rounded-lg font-mono text-[11px] font-bold cursor-pointer ${
+                        carryoverScope === "scoped"
+                          ? "bg-violet-700 text-white"
+                          : "bg-white border border-[#e0e0fa] text-[#434655]"
+                      }`}
+                    >
+                      Semua ({scopedLogsBase.length})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isCarryingOver}
+                      onClick={() => setCarryoverScope("filtered")}
+                      className={`px-2.5 py-1 rounded-lg font-mono text-[11px] font-bold cursor-pointer ${
+                        carryoverScope === "filtered"
+                          ? "bg-violet-700 text-white"
+                          : "bg-white border border-[#e0e0fa] text-[#434655]"
+                      }`}
+                    >
+                      Sesuai Filter Tabel ({filteredLogs.length})
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {carryoverSourceMonth === carryoverTargetMonth ? (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-800">
+                  Bulan sumber dan bulan tujuan tidak boleh sama.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-3">
+                    <p className="text-[10px] font-bold uppercase tracking-wide text-violet-700">
+                      Siap Disalin
+                    </p>
+                    <p className="text-lg font-bold font-mono text-[#181a2c] mt-0.5">
+                      {carryoverPreview.eligibleItems.length} lot
+                    </p>
+                    <p className="text-[11px] font-mono text-violet-800">
+                      {carryoverPreview.totalIdleKg.toLocaleString("id-ID")} Kg total
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-teal-200 bg-teal-50/60 p-3">
+                    <p className="text-[10px] font-bold uppercase tracking-wide text-teal-800">
+                      Dilewati (Sudah Terisi)
+                    </p>
+                    <p className="text-lg font-bold font-mono text-[#181a2c] mt-0.5">
+                      {carryoverPreview.skippedExistingCount} lot
+                    </p>
+                    <p className="text-[11px] font-mono text-teal-800">
+                      {carryoverPreview.skippedSalesCount} sales ·{" "}
+                      {carryoverPreview.skippedAdminCount} admin
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-[#e0e0fa] bg-[#fafbff] p-3">
+                    <p className="text-[10px] font-bold uppercase tracking-wide text-[#646987]">
+                      Dilewati (Saldo 0 / Kosong)
+                    </p>
+                    <p className="text-lg font-bold font-mono text-[#181a2c] mt-0.5">
+                      {carryoverPreview.skippedZeroCount} lot
+                    </p>
+                    <p className="text-[11px] font-mono text-[#646987]">
+                      Tidak perlu dibawa
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {carryoverPreview.sampleRows.length > 0 && (
+                <div className="rounded-xl border border-[#e0e0fa] bg-[#fafbff] overflow-hidden">
+                  <div className="px-3 py-1.5 border-b border-[#e0e0fa] text-[10px] font-bold uppercase tracking-wide text-[#646987]">
+                    Contoh Data yang Akan Disalin (Maks. 5 Baris)
+                  </div>
+                  <div className="divide-y divide-[#eff0fc]">
+                    {carryoverPreview.sampleRows.map((s) => (
+                      <div
+                        key={s.doc_id}
+                        className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                      >
+                        <div className="min-w-0 truncate">
+                          <span className="font-mono font-bold text-[#181a2c]">
+                            {s.lot_no}
+                          </span>{" "}
+                          <span className="text-[#646987]">· {s.partner_name}</span>
+                        </div>
+                        <span className="font-mono font-bold text-violet-700 shrink-0">
+                          {s.idleKg.toLocaleString("id-ID")} Kg →{" "}
+                          {carryoverTargetMonth.toUpperCase()} (admin)
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-xl bg-[#f4f2ff]/60 border border-[#e0e0fa] px-3 py-2 text-[11px] text-[#434655] leading-relaxed">
+                Status sel bulan <strong>{carryoverTargetMonth.toUpperCase()}</strong> akan
+                ditandai <strong>admin</strong> sehingga belum dihitung sebagai kunjungan
+                sales. Begitu sales menginput atau mengonfirmasi stok lot tersebut,{" "}
+                <code>updated_by</code> otomatis berubah menjadi <strong>sales</strong>.
+              </div>
+
+              {carryoverError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700">
+                  {carryoverError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isCarryingOver}
+                  onClick={() => setCarryoverModalOpen(false)}
+                  className="h-9 px-4 rounded-xl bg-white border border-[#e0e0fa] hover:bg-[#f4f2ff] text-[#434655] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    isCarryingOver ||
+                    carryoverSourceMonth === carryoverTargetMonth ||
+                    carryoverPreview.eligibleItems.length === 0
+                  }
+                  onClick={handleConfirmCarryover}
+                  className="h-9 px-4 rounded-xl bg-violet-700 hover:bg-violet-800 text-white text-xs font-bold cursor-pointer disabled:opacity-45 flex items-center gap-1.5"
+                >
+                  <span className="material-symbols-outlined text-[15px]">
+                    content_copy
+                  </span>
+                  {isCarryingOver
+                    ? "Menyalin ke Firestore..."
+                    : `Salin ${carryoverPreview.eligibleItems.length} Lot ke ${carryoverTargetMonth.toUpperCase()}`}
                 </button>
               </div>
             </div>

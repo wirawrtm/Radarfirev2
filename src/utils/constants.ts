@@ -17,6 +17,41 @@ export const INDO_MONTHS = [
   "Des",
 ];
 
+export const INDO_MONTHS_FULL = [
+  "Januari",
+  "Februari",
+  "Maret",
+  "April",
+  "Mei",
+  "Juni",
+  "Juli",
+  "Agustus",
+  "September",
+  "Oktober",
+  "November",
+  "Desember",
+] as const;
+
+export function resolveMonthIdxFromFilter(monthFilter?: string): number {
+  if (!monthFilter || monthFilter === "All") return -1;
+  const firstWord = String(monthFilter).trim().split(/\s+/)[0]?.toLowerCase() || "";
+  if (!firstWord) return -1;
+  const fullIdx = INDO_MONTHS_FULL.findIndex((m) => m.toLowerCase() === firstWord);
+  if (fullIdx !== -1) return fullIdx;
+  return INDO_MONTHS.findIndex((m) => m.toLowerCase() === firstWord);
+}
+
+export function formatShortMonthLabel(monthFilter?: string): string {
+  if (!monthFilter || monthFilter === "All") return "Semua";
+  const idx = resolveMonthIdxFromFilter(monthFilter);
+  const parts = String(monthFilter).trim().split(/\s+/);
+  const year = parts[1] ? parts[1].slice(-2) : "";
+  if (idx !== -1) {
+    return year ? `${INDO_MONTHS[idx]} ${year}` : INDO_MONTHS[idx];
+  }
+  return monthFilter;
+}
+
 export const MONTH_KEYS = [
   "jan",
   "feb",
@@ -134,6 +169,7 @@ export const DEFAULT_ACCESS_RULES: Record<string, Record<string, boolean>> = {
     stock: true,
     pog: true,
     overview: true,
+    analyze: true,
     temp: true,
     access: true,
   },
@@ -143,6 +179,7 @@ export const DEFAULT_ACCESS_RULES: Record<string, Record<string, boolean>> = {
     stock: true,
     pog: true,
     overview: true,
+    analyze: true,
     temp: true,
     access: true,
   },
@@ -152,6 +189,7 @@ export const DEFAULT_ACCESS_RULES: Record<string, Record<string, boolean>> = {
     stock: true,
     pog: true,
     overview: true,
+    analyze: true,
     temp: true,
     access: true,
   },
@@ -161,6 +199,7 @@ export const DEFAULT_ACCESS_RULES: Record<string, Record<string, boolean>> = {
     stock: true,
     pog: true,
     overview: true,
+    analyze: true,
     temp: true,
     access: true,
   },
@@ -170,6 +209,7 @@ export const DEFAULT_ACCESS_RULES: Record<string, Record<string, boolean>> = {
     stock: true,
     pog: true,
     overview: true,
+    analyze: true,
     temp: true,
     access: true,
   },
@@ -179,6 +219,7 @@ export const DEFAULT_ACCESS_RULES: Record<string, Record<string, boolean>> = {
     stock: true,
     pog: true,
     overview: true,
+    analyze: true,
     temp: true,
     access: true,
   },
@@ -188,6 +229,7 @@ export const DEFAULT_ACCESS_RULES: Record<string, Record<string, boolean>> = {
     stock: true,
     pog: true,
     overview: true,
+    analyze: true,
     temp: true,
     access: true,
   },

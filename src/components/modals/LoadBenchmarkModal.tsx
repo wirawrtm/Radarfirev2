@@ -1,15 +1,21 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
-  run200UserLoadBenchmark,
-  type BenchmarkProgress,
   type EfficiencyDiagnosis,
-  type LoadBenchmarkResult,
+  type NetworkPressureMode,
 } from "../../utils/loadBenchmark";
+import {
+  abortBackgroundBenchmark,
+  getLiveStressState,
+  startBackgroundBenchmark,
+  startLiveStress,
+  stopLiveStress,
+  subscribeLiveStress,
+  type LiveStressState,
+} from "../../utils/liveStress";
 
 interface LoadBenchmarkModalProps {
   isOpen: boolean;
   onClose: () => void;
-  runNonce: number;
   employees: any[];
   kiosks: any[];
   workingData: any[];
@@ -23,10 +29,11 @@ const GRADE_STYLE: Record<EfficiencyDiagnosis["websiteGrade"], string> = {
   "Perlu Optimasi": "bg-rose-50 text-rose-700 border-rose-200",
 };
 
-function fmtMs(val: number): string {
-  if (!Number.isFinite(val)) return "0 ms";
-  if (val >= 1000) return `${(val / 1000).toFixed(2)} dtk`;
-  return `${val.toFixed(1)} ms`;
+function fmtDetik(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return "0,00 detik";
+  const sec = val / 1000;
+  const digits = sec < 0.05 ? 3 : 2;
+  return `${sec.toFixed(digits).replace(".", ",")} detik`;
 }
 
 function fmtNum(val: number): string {
@@ -36,7 +43,6 @@ function fmtNum(val: number): string {
 export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
   isOpen,
   onClose,
-  runNonce,
   employees,
   kiosks,
   workingData,
@@ -44,61 +50,47 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
   isOnline,
 }) => {
   const [userCount, setUserCount] = useState<50 | 100 | 200>(200);
+  const [networkMode, setNetworkMode] =
+    useState<NetworkPressureMode>("worst_case");
   const [includeCrudWriteTest, setIncludeCrudWriteTest] = useState<boolean>(true);
   const [includeFullCollectionColdRead, setIncludeFullCollectionColdRead] =
     useState<boolean>(true);
 
-  const [isRunning, setIsRunning] = useState<boolean>(false);
-  const [progress, setProgress] = useState<BenchmarkProgress | null>(null);
-  const [result, setResult] = useState<LoadBenchmarkResult | null>(null);
-  const [runError, setRunError] = useState<string | null>(null);
+  const [stressState, setStressState] = useState<LiveStressState>(() =>
+    getLiveStressState(),
+  );
 
-  const abortRef = useRef<AbortController | null>(null);
-  const isRunningRef = useRef<boolean>(false);
-  const lastRunNonceRef = useRef<number>(-1);
+  useEffect(() => {
+    return subscribeLiveStress(setStressState);
+  }, []);
+
+  const isRunning = stressState.benchmarkRunning;
+  const progress = stressState.benchmarkProgress;
+  const result = stressState.benchmarkResult;
+  const runError = stressState.benchmarkError;
 
   const startBenchmark = useCallback(
-    async (overrideUserCount?: 50 | 100 | 200) => {
-      if (isRunningRef.current) return;
+    async (
+      overrideUserCount?: 50 | 100 | 200,
+      overrideNetworkMode?: NetworkPressureMode,
+    ) => {
+      if (getLiveStressState().benchmarkRunning) return;
       const targetUsers = overrideUserCount ?? userCount;
-
-      const controller = new AbortController();
-      abortRef.current = controller;
-      isRunningRef.current = true;
-      setIsRunning(true);
-      setRunError(null);
-      setProgress({
-        phase: "cleanup_pre",
-        stepIndex: 0,
-        totalSteps: includeCrudWriteTest ? 7 : 3,
-        message: `Menyiapkan simulasi ${targetUsers} user bersamaan...`,
-        percent: 5,
+      const targetMode = overrideNetworkMode ?? networkMode;
+      await startBackgroundBenchmark({
+        userCount: targetUsers,
+        networkMode: targetMode,
+        employees,
+        kiosks,
+        workingData,
+        accessRules,
+        includeCrudWriteTest,
+        includeFullCollectionColdRead,
       });
-
-      try {
-        const res = await run200UserLoadBenchmark({
-          userCount: targetUsers,
-          employees,
-          kiosks,
-          workingData,
-          accessRules,
-          includeCrudWriteTest,
-          includeFullCollectionColdRead,
-          onProgress: (p) => setProgress(p),
-          signal: controller.signal,
-        });
-        setResult(res);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setRunError(msg);
-      } finally {
-        isRunningRef.current = false;
-        setIsRunning(false);
-        abortRef.current = null;
-      }
     },
     [
       userCount,
+      networkMode,
       employees,
       kiosks,
       workingData,
@@ -108,21 +100,16 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
     ],
   );
 
-  // Auto-run immediately when opened from the header button
-  useEffect(() => {
-    if (!isOpen) return;
-    if (lastRunNonceRef.current !== runNonce) {
-      lastRunNonceRef.current = runNonce;
-      setUserCount(200);
-      startBenchmark(200);
-    }
-  }, [isOpen, runNonce, startBenchmark]);
+  const handleOperateUnderPressure = () => {
+    startLiveStress({
+      dataset: { employees, kiosks, workingData, accessRules },
+      networkMode,
+      simulatedUsers: userCount,
+    });
+    onClose();
+  };
 
   const handleClose = () => {
-    if (isRunning) {
-      abortRef.current?.abort();
-      return;
-    }
     onClose();
   };
 
@@ -161,7 +148,7 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
       className="fixed inset-0 z-[120] bg-[#121528]/60 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5"
       role="dialog"
       aria-modal="true"
-      aria-label="Simulasi Performa 200 User"
+      aria-label="Simulasi Beban 200 Pengguna"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isRunning) {
           handleClose();
@@ -177,17 +164,34 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                 speed
               </span>
               <h2 className="text-base sm:text-lg font-bold tracking-tight text-[#181a2c] truncate">
-                Simulasi Beban 200 User Bersamaan — Website, Database &amp; CRUD
+                Simulasi Tekanan Terburuk: {userCount} Pengguna Bersamaan &amp; Sinyal Jelek
               </h2>
             </div>
             <p className="text-xs text-[#646987] mt-0.5">
-              Mengukur latensi login paralel, kalkulasi scope/KPI browser, efisiensi Sync (Cache vs Delta vs Full), dan throughput CRUD real ke Firestore (/hybrids terisolasi).
+              Mengukur ketahanan website saat {userCount} orang masuk bersamaan{" "}
+              {networkMode === "worst_case"
+                ? "di kondisi sinyal jelek (jeda lambat & gangguan jaringan)"
+                : "pada kondisi sinyal lancar"}
+              , sekaligus tes simpan, baca, ubah, dan hapus data nyata.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <select
-              aria-label="Jumlah User Simulasi"
+              aria-label="Kondisi Sinyal Simulasi"
+              disabled={isRunning}
+              value={networkMode}
+              onChange={(e) =>
+                setNetworkMode(e.target.value as NetworkPressureMode)
+              }
+              className="h-8 px-2.5 rounded-lg border border-[#d6d8f5] bg-white text-xs font-semibold text-[#181a2c] outline-none disabled:opacity-50"
+            >
+              <option value="worst_case">Sinyal Jelek (Tekanan Terburuk)</option>
+              <option value="normal">Sinyal Normal</option>
+            </select>
+
+            <select
+              aria-label="Jumlah Pengguna Simulasi"
               disabled={isRunning}
               value={userCount}
               onChange={(e) =>
@@ -195,10 +199,22 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
               }
               className="h-8 px-2.5 rounded-lg border border-[#d6d8f5] bg-white text-xs font-semibold text-[#181a2c] outline-none disabled:opacity-50"
             >
-              <option value={50}>50 User</option>
-              <option value={100}>100 User</option>
-              <option value={200}>200 User</option>
+              <option value={50}>50 Pengguna</option>
+              <option value={100}>100 Pengguna</option>
+              <option value={200}>200 Pengguna</option>
             </select>
+
+            <button
+              type="button"
+              onClick={handleOperateUnderPressure}
+              className="h-8 px-3 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              title="Tutup laporan ini dan langsung operasikan website sambil merasakan beban 200 pengguna & sinyal jelek"
+            >
+              <span className="material-symbols-outlined text-[15px]">
+                touch_app
+              </span>
+              <span>Operasikan Website</span>
+            </button>
 
             <button
               type="button"
@@ -213,8 +229,24 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
               >
                 {isRunning ? "progress_activity" : "play_arrow"}
               </span>
-              <span>{isRunning ? "Menguji..." : "Ulangi Simulasi"}</span>
+              <span>{isRunning ? "Sedang Menguji..." : "Ulangi Pengujian"}</span>
             </button>
+
+            {stressState.isActive && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopLiveStress();
+                  abortBackgroundBenchmark();
+                }}
+                className="h-8 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <span className="material-symbols-outlined text-[15px]">
+                  stop_circle
+                </span>
+                <span>Matikan Tekanan</span>
+              </button>
+            )}
 
             {result && !isRunning && (
               <button
@@ -225,22 +257,18 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                 <span className="material-symbols-outlined text-[15px]">
                   download
                 </span>
-                <span>JSON</span>
+                <span>Unduh Hasil</span>
               </button>
             )}
 
             <button
               type="button"
               onClick={handleClose}
-              title={
-                isRunning
-                  ? "Batalkan & bersihkan dokumen uji"
-                  : "Tutup hasil benchmark"
-              }
-              className="h-8 px-2.5 rounded-lg border border-[#d6d8f5] bg-white hover:bg-rose-50 hover:text-rose-700 text-xs font-semibold text-[#646987] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              title="Tutup jendela laporan"
+              className="h-8 px-2.5 rounded-lg border border-[#d6d8f5] bg-white hover:bg-slate-100 text-xs font-semibold text-[#646987] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
               <span className="material-symbols-outlined text-[16px]">close</span>
-              <span>{isRunning ? "Batal" : "Tutup"}</span>
+              <span>Tutup</span>
             </button>
           </div>
         </div>
@@ -257,7 +285,7 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                 className="rounded border-[#cfd2f0] text-[#154be2]"
               />
               <span className="font-medium text-[#343852]">
-                Uji CRUD Real {userCount} Dokumen (auto-hapus setelah selesai)
+                Tes Simpan, Baca, Ubah &amp; Hapus {userCount} Data Nyata (langsung dihapus lagi)
               </span>
             </label>
             <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
@@ -271,16 +299,26 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                 className="rounded border-[#cfd2f0] text-[#154be2]"
               />
               <span className="font-medium text-[#343852]">
-                Ukur 1× Cold Full Collection Read
+                Ikut Ukur 1× Pengambilan Semua Data dari Server
               </span>
             </label>
           </div>
 
-          {!isOnline && (
-            <span className="text-rose-600 font-semibold">
-              Browser offline — sambungkan internet untuk menguji ke Firestore.
-            </span>
-          )}
+          <div className="flex items-center gap-2">
+            {networkMode === "worst_case" && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 font-semibold">
+                <span className="material-symbols-outlined text-[14px]">
+                  signal_cellular_1_bar
+                </span>
+                <span>Mode Sinyal Jelek Aktif</span>
+              </span>
+            )}
+            {!isOnline && (
+              <span className="text-rose-600 font-semibold">
+                Internet sedang mati — sambungkan internet untuk menguji ke server.
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Body */}
@@ -296,7 +334,7 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                   <span className="truncate">{progress.message}</span>
                 </div>
                 <span className="font-mono tabular-nums shrink-0">
-                  Langkah {progress.stepIndex}/{progress.totalSteps} ({progress.percent}%)
+                  Tahap {progress.stepIndex} dari {progress.totalSteps} ({progress.percent}%)
                 </span>
               </div>
               <div className="h-2 w-full rounded-full bg-white/80 overflow-hidden">
@@ -315,7 +353,7 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                 error
               </span>
               <div>
-                <p className="font-bold">Simulasi Terhenti</p>
+                <p className="font-bold">Pengujian Terhenti</p>
                 <p className="mt-0.5">{runError}</p>
               </div>
             </div>
@@ -328,24 +366,24 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                 <div className="p-3.5 rounded-xl bg-white border border-[#e0e0fa]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold uppercase tracking-wide text-[#646987]">
-                      Login {result.userCount} User
+                      Login {result.userCount} Pengguna
                     </span>
                     <span className="text-[10px] font-bold px-2 py-0.5 rounded border bg-slate-50 text-slate-700 border-slate-200 font-mono tabular-nums">
-                      {loginOp?.successCount ?? 0}/{loginOp?.count ?? 0} OK
+                      {loginOp?.successCount ?? 0}/{loginOp?.count ?? 0} Berhasil
                     </span>
                   </div>
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-[#181a2c]">
-                    {fmtMs(loginOp?.totalMs ?? 0)}
+                    {fmtDetik(loginOp?.totalMs ?? 0)}
                   </div>
                   <p className="text-[11px] text-[#646987] mt-1 font-mono tabular-nums">
-                    p95: {fmtMs(loginOp?.p95Ms ?? 0)} · {loginOp?.opsPerSec ?? 0} login/dtk
+                    Batas lambat: {fmtDetik(loginOp?.p95Ms ?? 0)} · {Math.round(loginOp?.opsPerSec ?? 0)} orang/detik
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-white border border-[#e0e0fa]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold uppercase tracking-wide text-[#646987]">
-                      Performa Website
+                      Kecepatan Layar Website
                     </span>
                     <span
                       className={`text-[10px] font-bold px-2 py-0.5 rounded border ${GRADE_STYLE[result.diagnosis.websiteGrade]}`}
@@ -354,18 +392,22 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                     </span>
                   </div>
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-[#181a2c]">
-                    {fmtMs(hydrationOp?.totalMs ?? 0)}
+                    {fmtDetik(hydrationOp?.totalMs ?? 0)}
                   </div>
                   <p className="text-[11px] text-[#646987] mt-1 font-mono tabular-nums">
-                    {result.websiteHealth.avgFps} FPS · max jeda{" "}
-                    {result.websiteHealth.maxFrameGapMs} ms
+                    {result.websiteHealth.avgFps >= 50
+                      ? "Layar sangat lancar"
+                      : result.websiteHealth.avgFps >= 30
+                        ? "Layar cukup lancar"
+                        : "Layar agak berat"}{" "}
+                    · jeda terlama {fmtDetik(result.websiteHealth.maxFrameGapMs)}
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-white border border-[#e0e0fa]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold uppercase tracking-wide text-[#646987]">
-                      Efisiensi Sync DB
+                      Hemat Kuota Server
                     </span>
                     <span
                       className={`text-[10px] font-bold px-2 py-0.5 rounded border ${GRADE_STYLE[result.diagnosis.databaseGrade]}`}
@@ -374,18 +416,18 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                     </span>
                   </div>
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-[#154be2]">
-                    -{result.diagnosis.readSavingsPct.toFixed(1)}% Read
+                    Hemat {result.diagnosis.readSavingsPct.toFixed(1).replace(".", ",")}%
                   </div>
                   <p className="text-[11px] text-[#646987] mt-1 font-mono tabular-nums">
-                    {fmtNum(result.diagnosis.projected200UsersOptimizedReads)} vs{" "}
-                    {fmtNum(result.diagnosis.projected200UsersFullReads)} reads
+                    {fmtNum(result.diagnosis.projected200UsersOptimizedReads)} kali baca vs{" "}
+                    {fmtNum(result.diagnosis.projected200UsersFullReads)} jika tanpa hemat
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-white border border-[#e0e0fa]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold uppercase tracking-wide text-[#646987]">
-                      CRUD Firestore ({result.userCount} Dok)
+                      Tes Data Nyata ({result.userCount} Data)
                     </span>
                     <span
                       className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
@@ -401,15 +443,15 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                   </div>
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-[#181a2c]">
                     {result.includeCrudWriteTest
-                      ? `${avgCrudOpsSec} ops/dtk`
-                      : "Nonaktif"}
+                      ? `${avgCrudOpsSec} data/detik`
+                      : "Tidak Dijalankan"}
                   </div>
                   <p className="text-[11px] text-[#646987] mt-1 font-mono tabular-nums">
                     {result.includeCrudWriteTest
                       ? result.cleanupVerifiedZeroRemaining
-                        ? "Cleanup terverifikasi: 0 sisa dokumen"
-                        : `Peringatan: ${result.remainingBenchDocs} sisa dokumen`
-                      : "Centang Uji CRUD untuk tes tulis/hapus"}
+                        ? "Sudah bersih kembali: 0 data tes tersisa"
+                        : `Perhatian: masih ada ${result.remainingBenchDocs} data tes`
+                      : "Centang Tes Data Nyata untuk mencoba simpan & hapus"}
                   </p>
                 </div>
               </div>
@@ -419,15 +461,15 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                 <div className="px-4 py-3 border-b border-[#eceefd] flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-bold text-[#181a2c]">
-                      Rincian Latensi &amp; Throughput Semua Operasi
+                      Rincian Kecepatan Setiap Tahapan
                     </h3>
                     <p className="text-[11px] text-[#646987]">
-                      Diukur menggunakan high-resolution browser Performance timer (total durasi simulasi: {fmtMs(result.websiteHealth.totalBenchmarkMs)})
+                      Semua waktu ditampilkan dalam satuan detik (total durasi pengujian dari awal sampai selesai: {fmtDetik(result.websiteHealth.totalBenchmarkMs)})
                     </p>
                   </div>
                   {result.websiteHealth.heapSupported && (
                     <span className="text-[11px] font-mono tabular-nums text-[#646987]">
-                      JS Heap: {result.websiteHealth.heapBeforeMb} MB →{" "}
+                      Memori Browser: {result.websiteHealth.heapBeforeMb} MB →{" "}
                       {result.websiteHealth.heapAfterMb} MB (
                       {(result.websiteHealth.heapPeakDeltaMb ?? 0) >= 0 ? "+" : ""}
                       {result.websiteHealth.heapPeakDeltaMb} MB)
@@ -438,15 +480,15 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="bg-[#f7f8ff] border-b border-[#e8e8fa] text-[11px] uppercase tracking-wide text-[#646987]">
-                        <th className="py-2.5 px-4 font-semibold">Operasi</th>
-                        <th className="py-2.5 px-3 font-semibold text-right">Beban</th>
-                        <th className="py-2.5 px-3 font-semibold text-right">Total</th>
-                        <th className="py-2.5 px-3 font-semibold text-right">Avg</th>
-                        <th className="py-2.5 px-3 font-semibold text-right">p50</th>
-                        <th className="py-2.5 px-3 font-semibold text-right">p95</th>
-                        <th className="py-2.5 px-3 font-semibold text-right">p99</th>
-                        <th className="py-2.5 px-3 font-semibold text-right">Throughput</th>
-                        <th className="py-2.5 px-4 font-semibold text-right">Sukses</th>
+                        <th className="py-2.5 px-4 font-semibold">Tahapan / Proses</th>
+                        <th className="py-2.5 px-3 font-semibold text-right">Jumlah</th>
+                        <th className="py-2.5 px-3 font-semibold text-right">Total Waktu</th>
+                        <th className="py-2.5 px-3 font-semibold text-right">Rata-rata</th>
+                        <th className="py-2.5 px-3 font-semibold text-right">Waktu Umum</th>
+                        <th className="py-2.5 px-3 font-semibold text-right">Batas Lambat</th>
+                        <th className="py-2.5 px-3 font-semibold text-right">Paling Lama</th>
+                        <th className="py-2.5 px-3 font-semibold text-right">Kecepatan</th>
+                        <th className="py-2.5 px-4 font-semibold text-right">Berhasil</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#eff0fc]">
@@ -468,22 +510,22 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                               {op.count} {op.unitLabel}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap">
-                              {fmtMs(op.totalMs)}
+                              {fmtDetik(op.totalMs)}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                              {fmtMs(op.avgMs)}
+                              {fmtDetik(op.avgMs)}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                              {fmtMs(op.p50Ms)}
+                              {fmtDetik(op.p50Ms)}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-[#154be2] whitespace-nowrap">
-                              {fmtMs(op.p95Ms)}
+                              {fmtDetik(op.p95Ms)}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                              {fmtMs(op.p99Ms)}
+                              {fmtDetik(op.p99Ms)}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                              {op.opsPerSec.toFixed(1)}/dtk
+                              {op.opsPerSec.toFixed(1).replace(".", ",")} / detik
                             </td>
                             <td className="py-2.5 px-4 text-right whitespace-nowrap">
                               <span
@@ -510,10 +552,10 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                 <div className="bg-white border border-[#e0e0fa] rounded-xl p-4 space-y-3">
                   <div>
                     <h3 className="text-sm font-bold text-[#181a2c]">
-                      Efisiensi Query Database (Cache vs Delta vs Cold Full)
+                      Perbandingan Cara Mengambil Data
                     </h3>
                     <p className="text-[11px] text-[#646987]">
-                      Perbandingan waktu muat dan konsumsi Firestore read unit untuk 7 koleksi utama
+                      Membandingkan waktu tunggu dan jumlah data yang diambil untuk 7 tabel utama (dari memori perangkat vs data terbaru vs semua data)
                     </p>
                   </div>
 
@@ -536,9 +578,9 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                               {strat.label}
                             </span>
                             <span className="font-mono tabular-nums text-[#181a2c] font-bold">
-                              {fmtMs(strat.durationMs)} ·{" "}
-                              {fmtNum(strat.docsReturned)} docs ·{" "}
-                              {fmtNum(strat.estimatedServerReads)} reads
+                              {fmtDetik(strat.durationMs)} ·{" "}
+                              {fmtNum(strat.docsReturned)} data ·{" "}
+                              {fmtNum(strat.estimatedServerReads)} bacaan server
                             </span>
                           </div>
                           <div className="h-2 w-full rounded-full bg-[#eef0fc] overflow-hidden">
@@ -560,10 +602,10 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                 <div className="bg-white border border-[#e0e0fa] rounded-xl overflow-hidden flex flex-col">
                   <div className="px-4 py-3 border-b border-[#eceefd]">
                     <h3 className="text-sm font-bold text-[#181a2c]">
-                      Hidrasi Sesi {result.userCount} User per Jabatan
+                      Waktu Menyiapkan Layar {result.userCount} Pengguna per Jabatan
                     </h3>
                     <p className="text-[11px] text-[#646987]">
-                      Waktu CPU client untuk memetakan hierarki tim, partner, dan metrik POG per role
+                      Lama waktu komputer atau HP menyusun daftar tim, mitra, dan angka stok sesuai jabatan masing-masing
                     </p>
                   </div>
                   <div className="overflow-x-auto flex-1">
@@ -571,11 +613,11 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                       <thead>
                         <tr className="bg-[#f7f8ff] border-b border-[#e8e8fa] text-[11px] uppercase tracking-wide text-[#646987]">
                           <th className="py-2 px-3.5 font-semibold">Jabatan</th>
-                          <th className="py-2 px-2.5 font-semibold text-right">Sesi</th>
-                          <th className="py-2 px-2.5 font-semibold text-right">Partner</th>
-                          <th className="py-2 px-2.5 font-semibold text-right">Logs</th>
-                          <th className="py-2 px-2.5 font-semibold text-right">Avg</th>
-                          <th className="py-2 px-3.5 font-semibold text-right">p95</th>
+                          <th className="py-2 px-2.5 font-semibold text-right">Orang</th>
+                          <th className="py-2 px-2.5 font-semibold text-right">Mitra</th>
+                          <th className="py-2 px-2.5 font-semibold text-right">Catatan</th>
+                          <th className="py-2 px-2.5 font-semibold text-right">Rata-rata</th>
+                          <th className="py-2 px-3.5 font-semibold text-right">Batas Lambat</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#eff0fc]">
@@ -593,11 +635,11 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                             <td className="py-2 px-2.5 text-right font-mono tabular-nums">
                               {rb.avgScopedLogs}
                             </td>
-                            <td className="py-2 px-2.5 text-right font-mono tabular-nums">
-                              {rb.avgHydrationMs.toFixed(2)} ms
+                            <td className="py-2 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                              {fmtDetik(rb.avgHydrationMs)}
                             </td>
-                            <td className="py-2 px-3.5 text-right font-mono tabular-nums font-semibold text-[#154be2]">
-                              {rb.p95HydrationMs.toFixed(2)} ms
+                            <td className="py-2 px-3.5 text-right font-mono tabular-nums font-semibold text-[#154be2] whitespace-nowrap">
+                              {fmtDetik(rb.p95HydrationMs)}
                             </td>
                           </tr>
                         ))}
@@ -611,13 +653,13 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
               <div className="bg-white border border-[#e0e0fa] rounded-xl p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-[#181a2c]">
-                    Kesimpulan Efisiensi Sistem (Berbasis Pengukuran Aktual)
+                    Kesimpulan Hasil Pengujian
                   </h3>
                   <div className="text-[11px] font-mono tabular-nums text-[#646987]">
-                    Tercepat: {result.diagnosis.fastestOp.label} (p95{" "}
-                    {fmtMs(result.diagnosis.fastestOp.p95Ms)}) · Terlama:{" "}
-                    {result.diagnosis.slowestOp.label} (p95{" "}
-                    {fmtMs(result.diagnosis.slowestOp.p95Ms)})
+                    Paling cepat: {result.diagnosis.fastestOp.label} (
+                    {fmtDetik(result.diagnosis.fastestOp.p95Ms)}) · Paling lama:{" "}
+                    {result.diagnosis.slowestOp.label} (
+                    {fmtDetik(result.diagnosis.slowestOp.p95Ms)})
                   </div>
                 </div>
 
@@ -630,7 +672,7 @@ export const LoadBenchmarkModal: React.FC<LoadBenchmarkModalProps> = ({
                 {result.errors.length > 0 && (
                   <div className="mt-2 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px] space-y-1">
                     <div className="font-bold">
-                      Catatan Error Saat Pengujian ({result.errors.length}):
+                      Catatan Kendala Saat Pengujian ({result.errors.length}):
                     </div>
                     {result.errors.map((e, idx) => (
                       <div key={idx} className="font-mono break-all">
