@@ -6,6 +6,7 @@ import { PartnerEditModal } from "../modals/PartnerEditModal";
 import { PartnerDeleteModal } from "../modals/PartnerDeleteModal";
 import { EmployeeEditModal } from "../modals/EmployeeEditModal";
 import { EmployeeDeleteModal } from "../modals/EmployeeDeleteModal";
+import { StickyHorizontalScroll } from "../common/StickyHorizontalScroll";
 import { useFirebase } from "../../contexts/FirebaseContext";
 import {
   buildDefaultWeekConfig,
@@ -87,6 +88,8 @@ export interface TempTabProps {
   handleDeleteEmployeeConfirm?: () => Promise<void>;
   isActionLoading?: boolean;
   onRefreshDatabase?: () => Promise<void>;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
 }
 
 type CollectionKey =
@@ -192,6 +195,8 @@ export const TempTab: React.FC<TempTabProps> = ({
   handleEditEmployeeSave,
   handleDeleteEmployeeConfirm,
   isActionLoading = false,
+  isFullscreen = false,
+  onToggleFullscreen,
 }) => {
   const [activeCollection, setActiveCollection] = useState<CollectionKey>("opname_logs");
   const [viewMode, setViewMode] = useState<"table" | "json">("table");
@@ -4234,6 +4239,28 @@ export const TempTab: React.FC<TempTabProps> = ({
             <span className="material-symbols-outlined text-[15px]">download</span>
             Export .xlsx
           </button>
+
+          {onToggleFullscreen && (
+            <button
+              type="button"
+              onClick={() => onToggleFullscreen()}
+              className={`h-9 px-3 rounded-xl text-xs font-mono font-semibold flex items-center gap-1.5 cursor-pointer border transition-colors ${
+                isFullscreen
+                  ? "bg-amber-400 hover:bg-amber-300 text-[#181a2c] border-amber-300 font-bold"
+                  : "bg-white border-[#e0e0fa] hover:bg-[#f4f2ff] text-[#181a2c]"
+              }`}
+              title={
+                isFullscreen
+                  ? "Keluar dari mode Fullscreen"
+                  : "Perbesar tampilan ke Fullscreen"
+              }
+            >
+              <span className="material-symbols-outlined text-[15px]">
+                {isFullscreen ? "fullscreen_exit" : "fullscreen"}
+              </span>
+              {isFullscreen ? "Keluar Fullscreen" : "Fullscreen"}
+            </button>
+          )}
         </div>
       </div>
 
@@ -4287,7 +4314,7 @@ export const TempTab: React.FC<TempTabProps> = ({
         </div>
       ) : (
         /* View Mode: Pure Database Table (Strict Document ID & Foreign Keys + Inline Multi-Row Drafts) */
-        <div className="bg-white rounded-2xl border border-[#e0e0fa] overflow-hidden">
+        <div className="bg-white rounded-2xl border border-[#e0e0fa] overflow-clip">
           <datalist id="inline-lots-list">
             {opnameLotOptions.list.map((l) => (
               <option key={l.lot_no} value={l.lot_no} />
@@ -4623,7 +4650,7 @@ export const TempTab: React.FC<TempTabProps> = ({
             </div>
           )}
 
-          <div className="overflow-x-auto">
+          <StickyHorizontalScroll>
             {/* 1. opname_logs (Header Per Bulan: April -> Maret dengan IN, IDLE, POG) */}
             {activeCollection === "opname_logs" && (
               <div>
@@ -7054,7 +7081,7 @@ export const TempTab: React.FC<TempTabProps> = ({
                 </tbody>
               </table>
             )}
-          </div>
+          </StickyHorizontalScroll>
 
           {/* Pagination Control Bar */}
           <div className="px-4 py-3 bg-[#fbf8ff] border-t border-[#e0e0fa] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">

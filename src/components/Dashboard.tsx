@@ -128,6 +128,8 @@ const Dashboard = ({
   setFilterBelowArea,
   filterBelowCrop,
   setFilterBelowCrop,
+  isFullscreen = false,
+  onToggleFullscreen,
 }: any) => {
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const dropdownRef = useRef(null);
@@ -6366,7 +6368,11 @@ const Dashboard = ({
   }
 
   return (
-    <div className="w-full max-w-2xl mx-auto lg:max-w-5xl xl:max-w-6xl px-5 pb-8 relative">
+    <div
+      className={`w-full max-w-2xl mx-auto md:max-w-none px-5 ${
+        isFullscreen ? "lg:px-6" : "lg:px-8"
+      } pb-8 md:pb-12 md:h-full md:overflow-y-auto md:overflow-x-hidden desktop-scrollbar scroll-smooth relative`}
+    >
       <div className="flex items-stretch gap-2 mb-8 mt-6 -ml-2.5">
         <button
           type="button"
@@ -6613,6 +6619,28 @@ const Dashboard = ({
                     {isLiveStressActive ? "Tekanan 200 User Aktif" : "Simulasi 200 User"}
                   </span>
                 </button>
+                {onToggleFullscreen && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleFullscreen()}
+                    aria-label={isFullscreen ? "Keluar Fullscreen" : "Mode Fullscreen"}
+                    className={`h-8 px-2.5 gap-1 inline-flex items-center justify-center rounded-lg border shadow-sm text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                      isFullscreen
+                        ? "bg-amber-400 hover:bg-amber-300 text-[#181a2c] border-amber-200"
+                        : "bg-white/20 hover:bg-white/30 border-white/30 text-white"
+                    }`}
+                    title={
+                      isFullscreen
+                        ? "Keluar dari mode Fullscreen"
+                        : "Perbesar tampilan ke Fullscreen"
+                    }
+                  >
+                    <span className="material-symbols-outlined text-[16px]">
+                      {isFullscreen ? "fullscreen_exit" : "fullscreen"}
+                    </span>
+                    <span>{isFullscreen ? "Keluar Fullscreen" : "Fullscreen"}</span>
+                  </button>
+                )}
                 {!userData?.isPublic && !isAuthorizedFirebase && (
                   <button
                     type="button"
@@ -7126,6 +7154,8 @@ const Dashboard = ({
               await fetchWorkingData();
               setChannelsRefreshKey((k) => k + 1);
             }}
+            isFullscreen={isFullscreen}
+            onToggleFullscreen={onToggleFullscreen}
           />
         )}
       </Suspense>

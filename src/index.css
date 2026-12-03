@@ -96,6 +96,35 @@ body {
   background: #c4c5d8;
 }
 
+/* Comfortable desktop scrollbar for main workspace */
+.desktop-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #c4c5d8 #f4f2ff;
+}
+.desktop-scrollbar::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.desktop-scrollbar::-webkit-scrollbar-track {
+  background: #f4f2ff;
+  border-radius: 9999px;
+}
+.desktop-scrollbar::-webkit-scrollbar-thumb {
+  background: #c4c5d8;
+  border-radius: 9999px;
+  border: 1px solid #f4f2ff;
+}
+.desktop-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #8e94b7;
+}
+
+.no-scrollbar-x {
+  scrollbar-width: none;
+}
+.no-scrollbar-x::-webkit-scrollbar {
+  display: none;
+}
+
 /* Clockwise and back rotation animation for the greeting icon */
 @keyframes rotate-clockwise-and-back {
   0% {

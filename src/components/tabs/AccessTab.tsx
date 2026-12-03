@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { DEFAULT_ACCESS_RULES } from "../../utils/constants";
 import { cleanForMatch } from "../../utils/formatters";
 import { normalizePosition } from "../../utils/hierarchy";
+import { StickyHorizontalScroll } from "../common/StickyHorizontalScroll";
 
 interface AccessTabProps {
   allPositionsList: string[];
@@ -504,7 +505,7 @@ export default function AccessTab({
       )}
 
       {/* Main Matrix Card */}
-      <div className="bg-white rounded-[24px] shadow-[0_12px_32px_rgba(21,75,226,0.03)] border border-[#154be2]/10 overflow-hidden">
+      <div className="bg-white rounded-[24px] shadow-[0_12px_32px_rgba(21,75,226,0.03)] border border-[#154be2]/10 overflow-clip">
         <div className="p-5 sm:p-6 border-b border-[#f1f5f9] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="size-9 rounded-xl bg-[#154be2]/10 flex items-center justify-center shrink-0">
@@ -536,7 +537,7 @@ export default function AccessTab({
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        <StickyHorizontalScroll>
           <table className="w-full text-left border-collapse min-w-[820px]">
             <thead>
               <tr className="bg-[#fbfaff]">
@@ -710,7 +711,7 @@ export default function AccessTab({
               )}
             </tbody>
           </table>
-        </div>
+        </StickyHorizontalScroll>
 
         {/* Footer Info & Save Action */}
         <div className="p-5 border-t border-[#f1f5f9] bg-[#fbfaff] flex flex-col md:flex-row justify-between items-start md:items-center gap-4">

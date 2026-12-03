@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { AdvantaLogo } from "./AdvantaLogo";
 import { DEFAULT_ACCESS_RULES } from "./utils/constants";
 import { cleanForMatch } from "./utils/formatters";
@@ -74,6 +74,33 @@ export default function App() {
   const [filterBelowCrop, setFilterBelowCrop] = useState("All");
 
   const [isSidebarExpanded, setIsSidebarExpanded] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    const next = !isFullscreen;
+    setIsFullscreen(next);
+    try {
+      if (next) {
+        if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+          await document.documentElement.requestFullscreen();
+        }
+      } else if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Fallback gracefully when native Fullscreen API is blocked (e.g. iframe policy)
+    }
+  }, [isFullscreen]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      if (!document.fullscreenElement) {
+        setIsFullscreen((prev) => (prev ? false : prev));
+      }
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
   const isSoleAdmin = Boolean(
     userData &&
       !userData.isPublic &&
@@ -385,8 +412,9 @@ export default function App() {
   }
 
   return userData ? (
-    <div className="min-h-screen supports-[min-height:100dvh]:min-h-[100dvh] bg-[#fbf8ff] font-sans selection:bg-[#edecff] text-[#181a2c] flex flex-col md:flex-row w-full mx-auto relative transition-all duration-300">
+    <div className="min-h-screen supports-[min-height:100dvh]:min-h-[100dvh] md:h-screen md:overflow-hidden bg-[#fbf8ff] font-sans selection:bg-[#edecff] text-[#181a2c] flex flex-col md:flex-row w-full mx-auto relative transition-all duration-300">
       {/* Sidebar Desktop */}
+      {!isFullscreen && (
       <div
         className={`hidden md:flex flex-col ${
           isSidebarExpanded ? "w-20 lg:w-64" : "w-20"
@@ -639,8 +667,9 @@ export default function App() {
           )}
         </div>
       </div>
+      )}
 
-      <div className="flex-1 w-full min-w-0 max-w-2xl lg:max-w-4xl xl:max-w-5xl mx-auto shadow-2xl md:shadow-none bg-[#fbf8ff] relative overflow-hidden pb-24 md:pb-8">
+      <div className="flex-1 w-full min-w-0 max-w-2xl md:max-w-none mx-auto shadow-2xl md:shadow-none bg-[#fbf8ff] relative overflow-hidden md:h-full pb-24 md:pb-0">
         <Dashboard
           userData={userData}
           activeTab={activeTab}
@@ -665,10 +694,13 @@ export default function App() {
           setFilterBelowArea={setFilterBelowArea}
           filterBelowCrop={filterBelowCrop}
           setFilterBelowCrop={setFilterBelowCrop}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={handleToggleFullscreen}
         />
       </div>
 
       {/* Mobile Navigation */}
+      {!isFullscreen && (
       <div
         className={`md:hidden fixed bottom-3 left-4 right-4 max-w-sm mx-auto flex items-end justify-between gap-3 z-50 transition-all duration-300 ${
           isMenuVisible
@@ -850,8 +882,9 @@ export default function App() {
           </button>
         ) : null}
       </div>
+      )}
 
-      {!isMenuVisible && (
+      {!isFullscreen && !isMenuVisible && (
         <button
           onClick={() => setIsMenuVisible(true)}
           className="md:hidden fixed bottom-4 right-4 bg-gradient-to-r from-primary to-cyan-400 text-white size-9 rounded-full shadow-[0_6px_20px_rgba(21,75,226,0.25)] flex items-center justify-center hover:opacity-95 active:scale-[0.98] transition-all z-50 animate-in fade-in slide-in-from-bottom-4 duration-300 cursor-pointer"

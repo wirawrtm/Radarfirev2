@@ -14,6 +14,7 @@ import {
 } from "recharts";
 import * as XLSX from "xlsx";
 import { CROP_OPTIONS, resolveMonthIdxFromFilter } from "../../utils/constants";
+import { StickyHorizontalScroll } from "../common/StickyHorizontalScroll";
 import {
   checkCropMatch,
   cleanForMatch,
@@ -2447,14 +2448,14 @@ export default function AnalyzeTab({
         </div>
 
         {/* 12-Month Breakdown Table */}
-        <div className="lg:col-span-3 bg-white border border-[#e0e0fa] rounded-2xl overflow-hidden">
+        <div className="lg:col-span-3 bg-white border border-[#e0e0fa] rounded-2xl overflow-clip">
           <div className="px-4 py-3 border-b border-[#eceefd] flex items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-[#181a2c]">
               Rincian Angka Setiap Bulan (Apr 26 – Mar 27)
             </h3>
             <span className="text-[11px] text-[#646987]">Satuan: {unitLabel}</span>
           </div>
-          <div className="overflow-x-auto">
+          <StickyHorizontalScroll>
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-[#f7f8ff] border-b border-[#e8e8fa] text-[10px] uppercase tracking-wide text-[#646987]">
@@ -2503,7 +2504,7 @@ export default function AnalyzeTab({
                 })}
               </tbody>
             </table>
-          </div>
+          </StickyHorizontalScroll>
         </div>
       </div>
     </div>
