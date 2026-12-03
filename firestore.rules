@@ -60,18 +60,92 @@ service cloud.firestore {
       return val is string && val in ['Field Corn', 'Fresh Corn', 'Vegetables', 'All'];
     }
 
+    function isValidWeekCell(w) {
+      return w is map &&
+        w.size() == 5 &&
+        w.keys().hasAll(['in', 'idle', 'pog', 'visit_date', 'updated_by']) &&
+        w.keys().hasOnly(['in', 'idle', 'pog', 'visit_date', 'updated_by']) &&
+        (w['in'] is int || w['in'] is float) && w['in'] >= 0 &&
+        (w['idle'] is int || w['idle'] is float) && w['idle'] >= 0 &&
+        (w['pog'] is int || w['pog'] is float) && w['pog'] >= 0 &&
+        isStr(w['visit_date'], 0, 20) &&
+        w['updated_by'] is string &&
+        w['updated_by'] in ['admin', 'sales'];
+    }
+
+    function isValidWeeksMap(weeks) {
+      return weeks is map &&
+        weeks.keys().hasOnly(['w1', 'w2', 'w3', 'w4']) &&
+        (!('w1' in weeks) || isValidWeekCell(weeks.w1)) &&
+        (!('w2' in weeks) || isValidWeekCell(weeks.w2)) &&
+        (!('w3' in weeks) || isValidWeekCell(weeks.w3)) &&
+        (!('w4' in weeks) || isValidWeekCell(weeks.w4));
+    }
+
     function isValidMonthCell(cell) {
       return cell == null || (
         cell is map &&
-        cell.size() == 4 &&
+        cell.size() >= 4 &&
+        cell.size() <= 5 &&
         cell.keys().hasAll(['in', 'idle', 'pog', 'updated_by']) &&
-        cell.keys().hasOnly(['in', 'idle', 'pog', 'updated_by']) &&
+        cell.keys().hasOnly(['in', 'idle', 'pog', 'updated_by', 'weeks']) &&
         (cell['in'] is int || cell['in'] is float) && cell['in'] >= 0 &&
         (cell['idle'] is int || cell['idle'] is float) && cell['idle'] >= 0 &&
         (cell['pog'] is int || cell['pog'] is float) && cell['pog'] >= 0 &&
         cell['updated_by'] is string &&
-        cell['updated_by'] in ['admin', 'sales']
+        cell['updated_by'] in ['admin', 'sales'] &&
+        (!('weeks' in cell) || isValidWeeksMap(cell['weeks']))
       );
+    }
+
+    function isValidWeekRange(r) {
+      return r is map &&
+        r.size() == 2 &&
+        r.keys().hasAll(['start', 'end']) &&
+        r.keys().hasOnly(['start', 'end']) &&
+        isStr(r.start, 8, 12) &&
+        isStr(r.end, 8, 12);
+    }
+
+    function isValidMonthWeekConfig(mc) {
+      return mc is map &&
+        mc.size() == 4 &&
+        mc.keys().hasAll(['w1', 'w2', 'w3', 'w4']) &&
+        mc.keys().hasOnly(['w1', 'w2', 'w3', 'w4']) &&
+        isValidWeekRange(mc.w1) &&
+        isValidWeekRange(mc.w2) &&
+        isValidWeekRange(mc.w3) &&
+        isValidWeekRange(mc.w4);
+    }
+
+    function isValidWeekConfigMonths(m) {
+      return m is map &&
+        m.size() == 12 &&
+        m.keys().hasAll(['apr', 'mei', 'jun', 'jul', 'ags', 'sep', 'okt', 'nov', 'des', 'jan', 'feb', 'mar']) &&
+        m.keys().hasOnly(['apr', 'mei', 'jun', 'jul', 'ags', 'sep', 'okt', 'nov', 'des', 'jan', 'feb', 'mar']) &&
+        isValidMonthWeekConfig(m.apr) &&
+        isValidMonthWeekConfig(m.mei) &&
+        isValidMonthWeekConfig(m.jun) &&
+        isValidMonthWeekConfig(m.jul) &&
+        isValidMonthWeekConfig(m.ags) &&
+        isValidMonthWeekConfig(m.sep) &&
+        isValidMonthWeekConfig(m.okt) &&
+        isValidMonthWeekConfig(m.nov) &&
+        isValidMonthWeekConfig(m.des) &&
+        isValidMonthWeekConfig(m.jan) &&
+        isValidMonthWeekConfig(m.feb) &&
+        isValidMonthWeekConfig(m.mar);
+    }
+
+    function isValidWeekConfig(data) {
+      return data.keys().hasAll(['doc_id', 'crop_year', 'months', 'ownerUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['doc_id', 'crop_year', 'months', 'ownerUid', 'createdAt', 'updatedAt']) &&
+        isValidId(data.doc_id) &&
+        isStr(data.crop_year, 4, 12) &&
+        isValidWeekConfigMonths(data.months) &&
+        isValidId(data.ownerUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
     }
 
     function isValidStringList(arr, maxItems) {
@@ -473,6 +547,25 @@ service cloud.firestore {
           'updatedAt'
         ]);
       allow delete: if isValidId(logId);
+    }
+
+    match /week_configs/{configId} {
+      allow get: if isValidId(configId);
+      allow list: if true;
+      allow create: if isValidId(configId) &&
+        isValidWeekConfig(incoming()) &&
+        incoming().doc_id == configId &&
+        (isAdmin() || isPublicOrAuthOwnerUid(incoming().ownerUid)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(configId) &&
+        isValidWeekConfig(incoming()) &&
+        incoming().doc_id == existing().doc_id &&
+        (isAdmin() || incoming().ownerUid == existing().ownerUid) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['crop_year', 'months', 'updatedAt']);
+      allow delete: if isValidId(configId);
     }
   }
 }

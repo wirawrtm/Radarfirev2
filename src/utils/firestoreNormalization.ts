@@ -11,14 +11,54 @@ export type DivisionStrict = "Field Corn" | "Fresh Corn" | "Vegetables";
 
 export type OpnameUpdatedBy = "admin" | "sales";
 
+export type WeekKey = "w1" | "w2" | "w3" | "w4";
+
+export const WEEK_KEYS: WeekKey[] = ["w1", "w2", "w3", "w4"];
+
+export type FiscalMonthKey =
+  | "apr"
+  | "mei"
+  | "jun"
+  | "jul"
+  | "ags"
+  | "sep"
+  | "okt"
+  | "nov"
+  | "des"
+  | "jan"
+  | "feb"
+  | "mar";
+
 export const normalizeOpnameUpdatedBy = (raw: any): OpnameUpdatedBy =>
   String(raw || "").trim().toLowerCase() === "admin" ? "admin" : "sales";
+
+export interface WeeklyOpnameCell {
+  in: number;
+  idle: number;
+  pog: number;
+  visit_date: string;
+  updated_by: OpnameUpdatedBy;
+}
 
 export interface MonthlyOpnameCell {
   in: number;
   idle: number;
   pog: number;
   updated_by: OpnameUpdatedBy;
+  weeks?: Partial<Record<WeekKey, WeeklyOpnameCell>>;
+}
+
+export interface WeekRange {
+  start: string;
+  end: string;
+}
+
+export type MonthWeekConfig = Record<WeekKey, WeekRange>;
+
+export interface WeekConfigFsDoc {
+  doc_id: string;
+  crop_year: string;
+  months: Record<FiscalMonthKey, MonthWeekConfig>;
 }
 
 export interface EmployeeFsDoc {
@@ -108,6 +148,7 @@ export interface NormalizedDataset {
   lots: LotFsDoc[];
   dr_shipments: DrShipmentFsDoc[];
   opname_logs: OpnameLogFsDoc[];
+  week_configs?: WeekConfigFsDoc[];
 }
 
 export const padFsId = (prefix: string, num: number, len = 3): string =>
@@ -1004,6 +1045,7 @@ export function hydrateDashboardFromNormalized(data: NormalizedDataset): {
       user: resolvedUser,
       pic: resolvedUser,
       originalUser: resolvedUser,
+      crop_year: log.crop_year || "FY2026",
       timestamp: new Date().toLocaleDateString("en-GB"),
       pog: 0,
       condition: "tetap",
@@ -1025,6 +1067,10 @@ export function hydrateDashboardFromNormalized(data: NormalizedDataset): {
       row[`pog_${key}`] = pogVal;
       row[`has_${key}`] = Boolean(cell);
       row[`upd_${key}`] = cell ? normalizeOpnameUpdatedBy(cell.updated_by) : "";
+      const sanitizedWeeks = cell?.weeks ? sanitizeWeeksMap(cell.weeks) : undefined;
+      if (sanitizedWeeks) {
+        row[`weeks_${key}`] = sanitizedWeeks;
+      }
       if (cell) {
         if (hasAnyCell) prevIdle = latestIdle;
         hasAnyCell = true;
@@ -1081,4 +1127,250 @@ export const parseDDMMYYYYToIso = (raw: any): string => {
   const iso = toIsoDateStr(s);
   return iso || new Date().toISOString().slice(0, 10);
 };
+
+// ============================================================================
+// 4-WEEK (W1-W4) PROGRESS TRACKING & MANUAL WEEKLY DATE RANGE HELPERS
+// ============================================================================
+
+export const getTodayIsoLocal = (): string => {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+};
+
+const pad2 = (n: number): string => String(n).padStart(2, "0");
+
+export function getDefaultMonthWeekRanges(periodYYYYMM: string): MonthWeekConfig {
+  const [yStr, mStr] = String(periodYYYYMM || "2026-04").split("-");
+  const year = Number(yStr) || 2026;
+  const monthNum = Math.min(12, Math.max(1, Number(mStr) || 4));
+  const lastDay = new Date(year, monthNum, 0).getDate();
+  const prefix = `${year}-${pad2(monthNum)}`;
+  return {
+    w1: { start: `${prefix}-01`, end: `${prefix}-07` },
+    w2: { start: `${prefix}-08`, end: `${prefix}-14` },
+    w3: { start: `${prefix}-15`, end: `${prefix}-21` },
+    w4: { start: `${prefix}-22`, end: `${prefix}-${pad2(lastDay)}` },
+  };
+}
+
+export function getFiscalPeriodForMonth(monthKey: FiscalMonthKey, cropYear = "FY2026"): string {
+  const match = String(cropYear || "FY2026").match(/(\d{4})/);
+  const baseYear = match ? Number(match[1]) : 2026;
+  const col = FISCAL_MONTH_COLS.find((c) => c.key === monthKey);
+  if (!col) return `${baseYear}-04`;
+  const calMonthNum = col.mIdx + 1;
+  const year = calMonthNum >= 4 ? baseYear : baseYear + 1;
+  return `${year}-${pad2(calMonthNum)}`;
+}
+
+export function buildDefaultWeekConfig(cropYear = "FY2026"): WeekConfigFsDoc {
+  const cleanCropYear = clampStr(cropYear || "FY2026", 12, "FY2026");
+  const months = {} as Record<FiscalMonthKey, MonthWeekConfig>;
+  FISCAL_MONTH_COLS.forEach(({ key }) => {
+    months[key] = getDefaultMonthWeekRanges(getFiscalPeriodForMonth(key, cleanCropYear));
+  });
+  return {
+    doc_id: toValidDocId(cleanCropYear, "FY2026"),
+    crop_year: cleanCropYear,
+    months,
+  };
+}
+
+export function normalizeWeekConfigDoc(raw: any, cropYearFallback = "FY2026"): WeekConfigFsDoc {
+  const cropYear = clampStr(raw?.crop_year || raw?.doc_id || cropYearFallback, 12, "FY2026");
+  const defaults = buildDefaultWeekConfig(cropYear);
+  const rawMonths = raw?.months && typeof raw.months === "object" ? raw.months : {};
+  const months = {} as Record<FiscalMonthKey, MonthWeekConfig>;
+
+  FISCAL_MONTH_COLS.forEach(({ key }) => {
+    const defM = defaults.months[key];
+    const srcM = rawMonths[key] && typeof rawMonths[key] === "object" ? rawMonths[key] : {};
+    months[key] = {
+      w1: {
+        start: clampStr(toIsoDateStr(srcM.w1?.start) || defM.w1.start, 12, defM.w1.start),
+        end: clampStr(toIsoDateStr(srcM.w1?.end) || defM.w1.end, 12, defM.w1.end),
+      },
+      w2: {
+        start: clampStr(toIsoDateStr(srcM.w2?.start) || defM.w2.start, 12, defM.w2.start),
+        end: clampStr(toIsoDateStr(srcM.w2?.end) || defM.w2.end, 12, defM.w2.end),
+      },
+      w3: {
+        start: clampStr(toIsoDateStr(srcM.w3?.start) || defM.w3.start, 12, defM.w3.start),
+        end: clampStr(toIsoDateStr(srcM.w3?.end) || defM.w3.end, 12, defM.w3.end),
+      },
+      w4: {
+        start: clampStr(toIsoDateStr(srcM.w4?.start) || defM.w4.start, 12, defM.w4.start),
+        end: clampStr(toIsoDateStr(srcM.w4?.end) || defM.w4.end, 12, defM.w4.end),
+      },
+    };
+  });
+
+  return {
+    doc_id: toValidDocId(raw?.doc_id || cropYear, "FY2026"),
+    crop_year: cropYear,
+    months,
+  };
+}
+
+export function getWeekRangesForMonth(
+  monthKey: FiscalMonthKey,
+  weekConfig?: WeekConfigFsDoc | null,
+): MonthWeekConfig {
+  if (weekConfig?.months?.[monthKey]) {
+    return weekConfig.months[monthKey];
+  }
+  return getDefaultMonthWeekRanges(getFiscalPeriodForMonth(monthKey, weekConfig?.crop_year || "FY2026"));
+}
+
+export function resolveMonthAndWeekFromDate(
+  dateIsoInput: string,
+  weekConfig?: WeekConfigFsDoc | null,
+): { monthKey: FiscalMonthKey; weekKey: WeekKey; range: WeekRange } {
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(dateIsoInput) ? dateIsoInput : getTodayIsoLocal();
+  const cfg = normalizeWeekConfigDoc(weekConfig || buildDefaultWeekConfig("FY2026"));
+
+  for (const { key: monthKey } of FISCAL_MONTH_COLS) {
+    const mCfg = cfg.months[monthKey];
+    for (const wk of WEEK_KEYS) {
+      const r = mCfg[wk];
+      if (r?.start && r?.end && iso >= r.start && iso <= r.end) {
+        return { monthKey, weekKey: wk, range: r };
+      }
+    }
+  }
+
+  // Fallback by calendar month + day bracket (w1:1-7, w2:8-14, w3:15-21, w4:22+)
+  const [, mmStr, ddStr] = iso.split("-");
+  const calIdx = Math.min(11, Math.max(0, (Number(mmStr) || 1) - 1));
+  const fallbackMonthKey = (MONTH_KEYS[calIdx] || "apr") as FiscalMonthKey;
+  const day = Number(ddStr) || 1;
+  const fallbackWeek: WeekKey = day <= 7 ? "w1" : day <= 14 ? "w2" : day <= 21 ? "w3" : "w4";
+  return {
+    monthKey: fallbackMonthKey,
+    weekKey: fallbackWeek,
+    range: getWeekRangesForMonth(fallbackMonthKey, cfg)[fallbackWeek],
+  };
+}
+
+export function getWeekRangeDayCount(range?: WeekRange | null): number {
+  if (!range?.start || !range?.end) return 0;
+  const s = new Date(`${range.start}T00:00:00`).getTime();
+  const e = new Date(`${range.end}T00:00:00`).getTime();
+  if (isNaN(s) || isNaN(e) || e < s) return 0;
+  return Math.round((e - s) / 86400000) + 1;
+}
+
+const SHORT_MONTH_NAMES_ID = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "Mei",
+  "Jun",
+  "Jul",
+  "Ags",
+  "Sep",
+  "Okt",
+  "Nov",
+  "Des",
+];
+
+export function formatWeekRangeShort(range?: WeekRange | null): string {
+  if (!range?.start || !range?.end) return "-";
+  const [, sm, sd] = range.start.split("-");
+  const [, em, ed] = range.end.split("-");
+  const sMon = SHORT_MONTH_NAMES_ID[(Number(sm) || 1) - 1] || sm;
+  const eMon = SHORT_MONTH_NAMES_ID[(Number(em) || 1) - 1] || em;
+  if (sm === em) {
+    return `${sd}–${ed} ${eMon}`;
+  }
+  return `${sd} ${sMon}–${ed} ${eMon}`;
+}
+
+export function sanitizeWeeksMap(
+  rawWeeks: any,
+): Partial<Record<WeekKey, WeeklyOpnameCell>> | undefined {
+  if (!rawWeeks || typeof rawWeeks !== "object") return undefined;
+  const result: Partial<Record<WeekKey, WeeklyOpnameCell>> = {};
+  let hasAny = false;
+  WEEK_KEYS.forEach((wk) => {
+    const w = rawWeeks[wk];
+    if (!w || typeof w !== "object") return;
+    const inVal = Number(w.in);
+    const idleVal = Number(w.idle);
+    const pogVal = Number(w.pog);
+    result[wk] = {
+      in: Number.isFinite(inVal) && inVal > 0 ? Number(inVal.toFixed(4)) : 0,
+      idle: Number.isFinite(idleVal) && idleVal > 0 ? Number(idleVal.toFixed(4)) : 0,
+      pog: Number.isFinite(pogVal) && pogVal > 0 ? Number(pogVal.toFixed(4)) : 0,
+      visit_date: clampStr(toIsoDateStr(w.visit_date) || "", 20),
+      updated_by: normalizeOpnameUpdatedBy(w.updated_by),
+    };
+    hasAny = true;
+  });
+  return hasAny ? result : undefined;
+}
+
+export function getLatestPopulatedWeek(
+  weeks?: Partial<Record<WeekKey, WeeklyOpnameCell>> | null,
+): { weekKey: WeekKey; cell: WeeklyOpnameCell } | null {
+  if (!weeks || typeof weeks !== "object") return null;
+  for (let i = WEEK_KEYS.length - 1; i >= 0; i--) {
+    const wk = WEEK_KEYS[i];
+    if (weeks[wk]) {
+      return { weekKey: wk, cell: weeks[wk]! };
+    }
+  }
+  return null;
+}
+
+export function rollupMonthCellFromWeeks(
+  rawWeeks: Partial<Record<WeekKey, WeeklyOpnameCell>> | null | undefined,
+  fallbackUpdatedBy: OpnameUpdatedBy = "sales",
+): MonthlyOpnameCell | null {
+  const weeks = sanitizeWeeksMap(rawWeeks);
+  if (!weeks) return null;
+
+  let totalIn = 0;
+  let totalPog = 0;
+  let hasSales = false;
+
+  WEEK_KEYS.forEach((wk) => {
+    const c = weeks[wk];
+    if (!c) return;
+    totalIn += c.in;
+    totalPog += c.pog;
+    if (c.updated_by === "sales") hasSales = true;
+  });
+
+  const latest = getLatestPopulatedWeek(weeks);
+  const idleVal = latest ? latest.cell.idle : 0;
+
+  return {
+    in: Number(totalIn.toFixed(4)),
+    idle: Number(idleVal.toFixed(4)),
+    pog: Number(totalPog.toFixed(4)),
+    updated_by: hasSales ? "sales" : normalizeOpnameUpdatedBy(fallbackUpdatedBy),
+    weeks,
+  };
+}
+
+export function sanitizeMonthCell(rawCell: any): MonthlyOpnameCell | null {
+  if (!rawCell || typeof rawCell !== "object") return null;
+  const weeks = sanitizeWeeksMap(rawCell.weeks);
+  const inVal = Number(rawCell.in);
+  const idleVal = Number(rawCell.idle);
+  const pogVal = Number(rawCell.pog);
+  return {
+    in: Number.isFinite(inVal) && inVal > 0 ? Number(inVal.toFixed(4)) : 0,
+    idle: Number.isFinite(idleVal) && idleVal > 0 ? Number(idleVal.toFixed(4)) : 0,
+    pog: Number.isFinite(pogVal) && pogVal > 0 ? Number(pogVal.toFixed(4)) : 0,
+    updated_by: normalizeOpnameUpdatedBy(rawCell.updated_by),
+    ...(weeks ? { weeks } : {}),
+  };
+}
+
 

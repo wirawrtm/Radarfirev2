@@ -153,7 +153,7 @@
     },
     "OpnameLog": {
       "title": "OpnameLog",
-      "description": "Monthly fiscal-year opname ledger (Apr-Mar) storing {in, idle, pog, updated_by} per month, where updated_by is strictly 'admin' or 'sales'.",
+      "description": "Monthly fiscal-year opname ledger (Apr-Mar) storing {in, idle, pog, updated_by, weeks?} per month, where updated_by is strictly 'admin' or 'sales' and optional weeks stores up to 4 weekly cells (w1..w4).",
       "type": "object",
       "properties": {
         "doc_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -179,6 +179,20 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["doc_id", "lot_no", "crop_year", "ownerUid", "createdAt", "updatedAt"]
+    },
+    "WeekConfig": {
+      "title": "WeekConfig",
+      "description": "Manual 4-week (w1..w4) fiscal calendar date range configuration per crop year, allowing variable week lengths (>7 days).",
+      "type": "object",
+      "properties": {
+        "doc_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "crop_year": { "type": "string", "minLength": 4, "maxLength": 12 },
+        "months": { "type": "object" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["doc_id", "crop_year", "months", "ownerUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -216,7 +230,11 @@
     },
     "/opname_logs/{logId}": {
       "schema": { "$ref": "#/entities/OpnameLog" },
-      "description": "Fiscal year Apr-Mar opname ledger per partner and lot."
+      "description": "Fiscal year Apr-Mar opname ledger per partner and lot with optional 4-week breakdown."
+    },
+    "/week_configs/{configId}": {
+      "schema": { "$ref": "#/entities/WeekConfig" },
+      "description": "Manual 4-week (w1..w4) date range definitions per fiscal crop year."
     }
   }
 }

@@ -29,7 +29,11 @@ import {
   FISCAL_MONTH_COLS,
   formatToDDMMYYYY,
   normalizeOpnameUpdatedBy,
+  normalizeWeekConfigDoc,
   parseDDMMYYYYToIso,
+  rollupMonthCellFromWeeks,
+  sanitizeMonthCell,
+  sanitizeWeeksMap,
   toIsoDateStr,
   toStrictDivision,
   toValidDocId,
@@ -43,6 +47,9 @@ import {
   type OpnameLogFsDoc,
   type OpnameUpdatedBy,
   type PartnerFsDoc,
+  type WeekConfigFsDoc,
+  type WeeklyOpnameCell,
+  type WeekKey,
 } from "../utils/firestoreNormalization";
 import { cleanForMatch, extractExpFromLot, getValidCategory } from "../utils/formatters";
 
@@ -403,7 +410,7 @@ export async function fetchAllFromCacheOnly(
     }
   };
 
-  const [employees, partners, rawHybrids, rawLots, rawDrShipments, rawOpnameLogs, accessDocs] =
+  const [employees, partners, rawHybrids, rawLots, rawDrShipments, rawOpnameLogs, accessDocs, rawWeekConfigs] =
     await Promise.all([
       readCacheCol<EmployeeFsDoc>("employees"),
       readCacheCol<PartnerFsDoc>("partners"),
@@ -412,6 +419,7 @@ export async function fetchAllFromCacheOnly(
       readCacheCol<DrShipmentFsDoc>("dr_shipments"),
       readCacheCol<OpnameLogFsDoc>("opname_logs"),
       readCacheCol<any>("access_rules"),
+      readCacheCol<WeekConfigFsDoc>("week_configs"),
     ]);
 
   const hasAny =
@@ -429,6 +437,7 @@ export async function fetchAllFromCacheOnly(
   const lots = enrichLotsWithSku(rawLots);
   const dr_shipments = enrichDrWithSku(rawDrShipments);
   const opname_logs = enrichLogsWithSku(rawOpnameLogs);
+  const week_configs = rawWeekConfigs.map((wc) => normalizeWeekConfigDoc(wc));
 
   return {
     dataset: {
@@ -438,6 +447,7 @@ export async function fetchAllFromCacheOnly(
       lots,
       dr_shipments,
       opname_logs,
+      week_configs,
     },
     accessRules,
     syncMode: "cache",
@@ -526,23 +536,25 @@ export async function fetchAllFirestoreData(
 
   if (lastSyncMs > 0) {
     const sinceTs = Timestamp.fromMillis(Math.max(0, lastSyncMs - 5000));
-    const [
-      deltaEmployees,
-      deltaPartners,
-      deltaHybrids,
-      deltaLots,
-      deltaDrShipments,
-      deltaOpnameLogs,
-      deltaAccessDocs,
-    ] = await Promise.all([
-      fetchColCachePlusDelta<EmployeeFsDoc>("employees", sinceTs),
-      fetchColCachePlusDelta<PartnerFsDoc>("partners", sinceTs),
-      fetchColCachePlusDelta<HybridFsDoc>("hybrids", sinceTs),
-      fetchColCachePlusDelta<LotFsDoc>("lots", sinceTs),
-      fetchColCachePlusDelta<DrShipmentFsDoc>("dr_shipments", sinceTs),
-      fetchColCachePlusDelta<OpnameLogFsDoc>("opname_logs", sinceTs),
-      fetchColCachePlusDelta<any>("access_rules", sinceTs),
-    ]);
+      const [
+        deltaEmployees,
+        deltaPartners,
+        deltaHybrids,
+        deltaLots,
+        deltaDrShipments,
+        deltaOpnameLogs,
+        deltaAccessDocs,
+        deltaWeekConfigs,
+      ] = await Promise.all([
+        fetchColCachePlusDelta<EmployeeFsDoc>("employees", sinceTs),
+        fetchColCachePlusDelta<PartnerFsDoc>("partners", sinceTs),
+        fetchColCachePlusDelta<HybridFsDoc>("hybrids", sinceTs),
+        fetchColCachePlusDelta<LotFsDoc>("lots", sinceTs),
+        fetchColCachePlusDelta<DrShipmentFsDoc>("dr_shipments", sinceTs),
+        fetchColCachePlusDelta<OpnameLogFsDoc>("opname_logs", sinceTs),
+        fetchColCachePlusDelta<any>("access_rules", sinceTs),
+        fetchColCachePlusDelta<WeekConfigFsDoc>("week_configs", sinceTs),
+      ]);
 
     if (
       deltaEmployees !== null &&
@@ -561,6 +573,7 @@ export async function fetchAllFirestoreData(
       const lots = enrichLotsWithSku(deltaLots);
       const dr_shipments = enrichDrWithSku(deltaDrShipments);
       const opname_logs = enrichLogsWithSku(deltaOpnameLogs);
+      const week_configs = (deltaWeekConfigs || []).map((wc) => normalizeWeekConfigDoc(wc));
 
       return {
         dataset: {
@@ -570,6 +583,7 @@ export async function fetchAllFirestoreData(
           lots,
           dr_shipments,
           opname_logs,
+          week_configs,
         },
         accessRules,
         syncMode: usedCacheFallback ? "cache" : "delta",
@@ -584,7 +598,7 @@ export async function fetchAllFirestoreData(
       preflightAccessDocs = await fetchColFull<any>("access_rules");
     }
 
-    const [employees, partners, rawHybrids, rawLots, rawDrShipments, rawOpnameLogs, accessDocs] =
+    const [employees, partners, rawHybrids, rawLots, rawDrShipments, rawOpnameLogs, accessDocs, rawWeekConfigs] =
       await Promise.all([
         fetchColFull<EmployeeFsDoc>("employees"),
         fetchColFull<PartnerFsDoc>("partners"),
@@ -593,6 +607,7 @@ export async function fetchAllFirestoreData(
         fetchColFull<DrShipmentFsDoc>("dr_shipments"),
         fetchColFull<OpnameLogFsDoc>("opname_logs"),
         preflightAccessDocs !== null ? Promise.resolve(preflightAccessDocs) : fetchColFull<any>("access_rules"),
+        fetchColFull<WeekConfigFsDoc>("week_configs").catch(() => []),
       ]);
 
     writeLastSyncMs(nowMs);
@@ -602,6 +617,7 @@ export async function fetchAllFirestoreData(
     const lots = enrichLotsWithSku(rawLots);
     const dr_shipments = enrichDrWithSku(rawDrShipments);
     const opname_logs = enrichLogsWithSku(rawOpnameLogs);
+    const week_configs = rawWeekConfigs.map((wc) => normalizeWeekConfigDoc(wc));
 
     return {
       dataset: {
@@ -611,6 +627,7 @@ export async function fetchAllFirestoreData(
         lots,
         dr_shipments,
         opname_logs,
+        week_configs,
       },
       accessRules,
       syncMode: "full",
@@ -703,6 +720,9 @@ export function subscribeToFirestoreCollections(
   listen("opname_logs", (docs) => {
     cachedLogs = docs;
     scheduleFlush({ opname_logs: enrichLogsWithSku(docs) });
+  });
+  listen("week_configs", (docs) => {
+    scheduleFlush({ week_configs: docs.map((d) => normalizeWeekConfigDoc(d)) });
   });
   listen("access_rules", (docs) => {
     const accessRules = parseAccessAndSkuMetaDocs(docs);
@@ -1020,19 +1040,7 @@ export async function migrateNormalizedDatasetToFirestore(
     };
     FISCAL_MONTH_COLS.forEach(({ key }) => {
       const c = log[key];
-      if (c) {
-        const cIn = Number(c.in);
-        const cIdle = Number(c.idle);
-        const cPog = Number(c.pog);
-        payload[key] = {
-          in: Number.isFinite(cIn) && cIn > 0 ? cIn : 0,
-          idle: Number.isFinite(cIdle) && cIdle > 0 ? cIdle : 0,
-          pog: Number.isFinite(cPog) && cPog > 0 ? cPog : 0,
-          updated_by: normalizeOpnameUpdatedBy(c.updated_by),
-        };
-      } else {
-        payload[key] = null;
-      }
+      payload[key] = c ? sanitizeMonthCell(c) : null;
     });
 
     stage3.push({
@@ -1595,17 +1603,38 @@ export async function saveBatchActivityToFirestore(
     FISCAL_MONTH_COLS.forEach(({ key }) => {
       const isEditedMonth = Boolean(item[`edited_${key}`]);
       const val = Number(item[key]);
+      const itemWeeks = sanitizeWeeksMap(item[`weeks_${key}`]);
+      const prevCell = existingLog?.[key];
+      const existingWeeks = sanitizeWeeksMap(prevCell?.weeks);
+      const mergedWeeks = sanitizeWeeksMap({
+        ...(existingWeeks || {}),
+        ...(itemWeeks || {}),
+      });
       const hasVal =
         item[key] !== undefined &&
         item[key] !== null &&
         String(item[key]).trim() !== "" &&
-        (val > 0 || isEditedMonth);
-      const prevCell = existingLog?.[key];
-      if (hasVal || prevCell) {
-        const qty =
-          hasVal
-            ? Math.max(0, val)
-            : Math.max(0, prevCell?.idle || 0);
+        (val > 0 || isEditedMonth || Boolean(itemWeeks));
+
+      if (hasVal || prevCell || mergedWeeks) {
+        const updSource =
+          item[`upd_${key}`] !== undefined && String(item[`upd_${key}`]).trim() !== ""
+            ? item[`upd_${key}`]
+            : prevCell?.updated_by;
+
+        if (mergedWeeks && (itemWeeks || (!hasVal && existingWeeks))) {
+          const rolled = rollupMonthCellFromWeeks(
+            mergedWeeks,
+            normalizeOpnameUpdatedBy(updSource),
+          );
+          if (rolled) {
+            monthPayload[key] = rolled;
+            prev = rolled.idle;
+            return;
+          }
+        }
+
+        const qty = hasVal ? Math.max(0, val) : Math.max(0, prevCell?.idle || 0);
         const inKg =
           isEditedMonth && item[`in_${key}`] !== undefined
             ? Math.max(0, Number(item[`in_${key}`]) || 0)
@@ -1620,15 +1649,12 @@ export async function saveBatchActivityToFirestore(
             : prev !== null && qty < prev
               ? prev - qty
               : 0;
-        const updSource =
-          item[`upd_${key}`] !== undefined && String(item[`upd_${key}`]).trim() !== ""
-            ? item[`upd_${key}`]
-            : prevCell?.updated_by;
         monthPayload[key] = {
           in: inKg,
           idle: qty,
           pog: pogKg,
           updated_by: normalizeOpnameUpdatedBy(updSource),
+          ...(mergedWeeks ? { weeks: mergedWeeks } : {}),
         };
         prev = qty;
       } else {
@@ -1972,6 +1998,7 @@ export async function addOpnameLogFirestore(
     idleKg: number;
     pogKg: number;
     updatedBy?: OpnameUpdatedBy;
+    weeks?: Partial<Record<WeekKey, WeeklyOpnameCell>>;
     existingLots: LotFsDoc[];
     existingLogs: OpnameLogFsDoc[];
   },
@@ -1993,12 +2020,14 @@ export async function addOpnameLogFirestore(
     params.existingLogs.find((l) => toValidDocId(l.doc_id) === legacyLogId);
   const logId = existingLog ? toValidDocId(existingLog.doc_id) : preferredLogId;
 
-  const cell: MonthlyOpnameCell = {
-    in: Math.max(0, Number(params.inKg) || 0),
-    idle: Math.max(0, Number(params.idleKg) || 0),
-    pog: Math.max(0, Number(params.pogKg) || 0),
-    updated_by: normalizeOpnameUpdatedBy(params.updatedBy),
-  };
+  const cleanWeeks = sanitizeWeeksMap(params.weeks);
+  const cell: MonthlyOpnameCell =
+    (cleanWeeks ? rollupMonthCellFromWeeks(cleanWeeks, normalizeOpnameUpdatedBy(params.updatedBy)) : null) || {
+      in: Math.max(0, Number(params.inKg) || 0),
+      idle: Math.max(0, Number(params.idleKg) || 0),
+      pog: Math.max(0, Number(params.pogKg) || 0),
+      updated_by: normalizeOpnameUpdatedBy(params.updatedBy),
+    };
 
   let existingLot = params.existingLots.find((l) => toValidDocId(l.doc_id) === lotNo);
   if (!existingLot) {
@@ -2474,12 +2503,8 @@ export async function bulkAddOpnameLogsFirestore(
       FISCAL_MONTH_COLS.forEach(({ key }) => {
         const cell = r.months[key];
         if (cell) {
-          updateData[key] = {
-            in: Math.max(0, Number(cell.in) || 0),
-            idle: Math.max(0, Number(cell.idle) || 0),
-            pog: Math.max(0, Number(cell.pog) || 0),
-            updated_by: normalizeOpnameUpdatedBy(cell.updated_by),
-          };
+          const sanitized = sanitizeMonthCell(cell);
+          if (sanitized) updateData[key] = sanitized;
         }
       });
       logOpsMap.set(logId, {
@@ -2500,14 +2525,7 @@ export async function bulkAddOpnameLogsFirestore(
       };
       FISCAL_MONTH_COLS.forEach(({ key }) => {
         const cell = r.months[key];
-        createData[key] = cell
-          ? {
-              in: Math.max(0, Number(cell.in) || 0),
-              idle: Math.max(0, Number(cell.idle) || 0),
-              pog: Math.max(0, Number(cell.pog) || 0),
-              updated_by: normalizeOpnameUpdatedBy(cell.updated_by),
-            }
-          : null;
+        createData[key] = cell ? sanitizeMonthCell(cell) : null;
       });
       logOpsMap.set(logId, {
         type: "create" as const,
@@ -2907,14 +2925,7 @@ export async function bulkUpdateOpnameLogsFirestore(
 
     FISCAL_MONTH_COLS.forEach(({ key }) => {
       const cell = r.months[key];
-      updateData[key] = cell
-        ? {
-            in: Math.max(0, Number(cell.in) || 0),
-            idle: Math.max(0, Number(cell.idle) || 0),
-            pog: Math.max(0, Number(cell.pog) || 0),
-            updated_by: normalizeOpnameUpdatedBy(cell.updated_by),
-          }
-        : null;
+      updateData[key] = cell ? sanitizeMonthCell(cell) : null;
     });
 
     logOps.push({
@@ -3252,15 +3263,48 @@ export async function moveOpnameLogMonthFirestore(
   try {
     await updateDoc(doc(db, "opname_logs", toValidDocId(targetLog.doc_id)), {
       [sourceKey]: null,
-      [targetCol.key]: {
-        in: Math.max(0, Number(sourceCell.in) || 0),
-        idle: Math.max(0, Number(sourceCell.idle) || 0),
-        pog: Math.max(0, Number(sourceCell.pog) || 0),
-        updated_by: normalizeOpnameUpdatedBy(sourceCell.updated_by),
-      },
+      [targetCol.key]: sanitizeMonthCell(sourceCell),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
+
+/**
+ * Save or update manual 4-week (w1..w4) date ranges for a fiscal crop year in /week_configs/{configId}.
+ */
+export async function saveWeekConfigFirestore(
+  user: User | null | undefined,
+  config: WeekConfigFsDoc,
+): Promise<WeekConfigFsDoc> {
+  const ownerUid = user?.uid || "public";
+  const normalized = normalizeWeekConfigDoc(config, config?.crop_year || "FY2026");
+  const docId = toValidDocId(normalized.doc_id || normalized.crop_year, "FY2026");
+  const path = `week_configs/${docId}`;
+  const ref = doc(db, "week_configs", docId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        crop_year: normalized.crop_year,
+        months: normalized.months,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        doc_id: docId,
+        crop_year: normalized.crop_year,
+        months: normalized.months,
+        ownerUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return { ...normalized, doc_id: docId };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+

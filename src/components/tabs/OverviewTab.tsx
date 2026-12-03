@@ -118,6 +118,24 @@ interface OverviewTabProps {
     total: number;
     clusters: Record<string, number>;
   }>;
+  weeklyProgressReport?: {
+    monthKey: string;
+    monthLabel: string;
+    totalKiosks: number;
+    hasWeeklyData: boolean;
+    weeks: Array<{
+      weekKey: string;
+      weekLabel: string;
+      rangeLabel: string;
+      daysCount: number;
+      stockIn: number;
+      idle: number;
+      pog: number;
+      visitedKiosks: number;
+      lotCount: number;
+      completionPct: number;
+    }>;
+  };
 }
 
 const CustomXAxisTick = (props: any) => {
@@ -187,6 +205,7 @@ export default function OverviewTab({
   selectedClusters,
   setSelectedClusters,
   grandTotalStats,
+  weeklyProgressReport,
 }: OverviewTabProps) {
   const [isOverviewFilterOpen, setIsOverviewFilterOpen] = useState(false);
   const [isChartFocusedModalOpen, setIsChartFocusedModalOpen] = useState(false);
@@ -1321,6 +1340,175 @@ export default function OverviewTab({
           </div>
         </div>
       </div>
+
+      {/* Section: Progress Mingguan (4 Minggu / Bulan) */}
+      {weeklyProgressReport && (
+        <div className="bg-white p-6 rounded-[24px] shadow-[0_12px_32px_rgba(21,75,226,0.03)] border border-[#154be2]/5 flex flex-col gap-5 mt-6">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-[#f0effc]/80">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <span className="material-symbols-outlined size-7 rounded-lg bg-emerald-50 text-emerald-600 text-[16px] inline-flex items-center justify-center shrink-0">
+                  calendar_view_week
+                </span>
+                <h3 className="text-sm font-bold text-[#181a2c] tracking-tight">
+                  Progress Mingguan ({weeklyProgressReport.monthLabel})
+                </h3>
+              </div>
+              <p className="text-[11px] text-[#8E94B7] mt-1">
+                Monitoring 4 minggu (W1–W4) per bulan sesuai rentang tanggal manual ·{" "}
+                {weeklyProgressReport.totalKiosks} total channel
+              </p>
+            </div>
+            <span className="px-3 py-1 rounded-xl bg-[#f4f2ff] border border-[#dce2ff] text-[10px] font-bold text-primary uppercase tracking-wider self-start sm:self-auto">
+              4 Minggu / Bulan
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {weeklyProgressReport.weeks.map((wk) => (
+              <div
+                key={wk.weekKey}
+                className="rounded-2xl border border-[#e6e7f7] bg-[#fbfaff] p-4 flex flex-col gap-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-extrabold text-[#181a2c] uppercase">
+                      {wk.weekLabel}
+                    </p>
+                    <p className="text-[10px] font-semibold text-[#646987]">
+                      {wk.rangeLabel}
+                      {wk.daysCount > 0 ? ` (${wk.daysCount} hr)` : ""}
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                      wk.completionPct >= 80
+                        ? "bg-emerald-100 text-emerald-800"
+                        : wk.completionPct > 0
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-slate-100 text-slate-600"
+                    }`}
+                  >
+                    {wk.completionPct}%
+                  </span>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between text-[10px] text-[#646987] font-semibold mb-1">
+                    <span>Check-in Kios</span>
+                    <span className="font-mono font-bold text-[#181a2c]">
+                      {wk.visitedKiosks}/{weeklyProgressReport.totalKiosks}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-[#e6e7f7] overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-primary to-emerald-500 rounded-full transition-all duration-300"
+                      style={{ width: `${Math.min(100, Math.max(0, wk.completionPct))}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-[#ecebf9] text-center">
+                  <div>
+                    <span className="block text-[9px] font-bold uppercase text-[#8E94B7]">
+                      IN
+                    </span>
+                    <span className="text-[11px] font-bold text-blue-700 font-mono">
+                      {formatOverviewWithUnit(wk.stockIn, overviewUseMt)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[9px] font-bold uppercase text-[#8E94B7]">
+                      IDLE
+                    </span>
+                    <span className="text-[11px] font-bold text-amber-700 font-mono">
+                      {formatOverviewWithUnit(wk.idle, overviewUseMt)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[9px] font-bold uppercase text-[#8E94B7]">
+                      POG
+                    </span>
+                    <span className="text-[11px] font-bold text-emerald-700 font-mono">
+                      {formatOverviewWithUnit(wk.pog, overviewUseMt)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {!weeklyProgressReport.hasWeeklyData && (
+            <div className="rounded-xl bg-[#f4f2ff]/60 border border-[#e0e0fa] px-3.5 py-2 text-[11px] text-[#434655]">
+              Belum ada input kunjungan mingguan (W1–W4) pada bulan{" "}
+              <strong>{weeklyProgressReport.monthLabel}</strong>. Begitu tim sales melakukan input atau edit stok di tab Home, grafik dan progres mingguan di atas terisi otomatis.
+            </div>
+          )}
+
+          {weeklyProgressReport.hasWeeklyData && (
+            <div className="h-52 w-full font-sans pt-1">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={weeklyProgressReport.weeks}
+                  margin={{ top: 15, right: 15, left: -15, bottom: 0 }}
+                >
+                  <CartesianGrid strokeDasharray="4 4" vertical={false} stroke="#e2e8f0" />
+                  <XAxis
+                    dataKey="weekLabel"
+                    tick={{ fill: "#4e5572", fontSize: 10, fontWeight: 700 }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    tick={{ fill: "#8E94B7", fontSize: 9, fontWeight: 500 }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: "white",
+                      borderRadius: "14px",
+                      border: "1px solid #e1e7ff",
+                      boxShadow: "0 10px 30px rgba(0,0,0,0.06)",
+                    }}
+                    labelStyle={{ fontSize: "11px", fontWeight: "bold", color: "#181a2c" }}
+                    itemStyle={{ fontSize: "10px", padding: "1px 0" }}
+                    formatter={(val: any) =>
+                      formatOverviewWithUnit(Number(val) || 0, overviewUseMt)
+                    }
+                  />
+                  <Legend
+                    iconSize={10}
+                    iconType="circle"
+                    wrapperStyle={{ fontSize: "10px", fontWeight: "bold", marginTop: "6px" }}
+                  />
+                  <Bar
+                    dataKey="stockIn"
+                    name={`Stock In (${overviewUseMt ? "MT" : "Kg"})`}
+                    fill="#2563eb"
+                    radius={[6, 6, 0, 0]}
+                    maxBarSize={36}
+                  />
+                  <Bar
+                    dataKey="idle"
+                    name={`Idle (${overviewUseMt ? "MT" : "Kg"})`}
+                    fill="#f59e0b"
+                    radius={[6, 6, 0, 0]}
+                    maxBarSize={36}
+                  />
+                  <Bar
+                    dataKey="pog"
+                    name={`POG (${overviewUseMt ? "MT" : "Kg"})`}
+                    fill="#10b981"
+                    radius={[6, 6, 0, 0]}
+                    maxBarSize={36}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Section: History Bulanan */}
       <div className="bg-white p-6 rounded-[24px] shadow-[0_12px_32px_rgba(21,75,226,0.03)] border border-[#154be2]/5 flex flex-col justify-between mt-6">

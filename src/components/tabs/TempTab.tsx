@@ -8,11 +8,23 @@ import { EmployeeEditModal } from "../modals/EmployeeEditModal";
 import { EmployeeDeleteModal } from "../modals/EmployeeDeleteModal";
 import { useFirebase } from "../../contexts/FirebaseContext";
 import {
+  buildDefaultWeekConfig,
   buildNormalizedCollections,
   formatToDDMMYYYY,
+  formatWeekRangeShort,
+  getDefaultMonthWeekRanges,
+  getFiscalPeriodForMonth,
+  getWeekRangeDayCount,
   normalizeOpnameUpdatedBy,
+  normalizeWeekConfigDoc,
+  sanitizeWeeksMap,
   toStrictDivision,
+  WEEK_KEYS,
+  type FiscalMonthKey,
   type OpnameUpdatedBy,
+  type WeekConfigFsDoc,
+  type WeekKey,
+  type WeeklyOpnameCell,
 } from "../../utils/firestoreNormalization";
 import {
   bulkAddDrShipmentsFirestore,
@@ -129,6 +141,7 @@ type MonthlyOpnameCell = {
   idle: number;
   pog: number;
   updated_by: OpnameUpdatedBy;
+  weeks?: Partial<Record<WeekKey, WeeklyOpnameCell>>;
 };
 
 const FISCAL_MONTH_COLS: Array<{
@@ -211,13 +224,14 @@ export const TempTab: React.FC<TempTabProps> = ({
     dir: "asc",
   });
   const [opnameMetricView, setOpnameMetricView] = useState<
-    "combined" | "in" | "idle" | "pog" | "updated_by"
+    "combined" | "in" | "idle" | "pog" | "updated_by" | "weeks"
   >("combined");
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(50);
   const {
     firebaseUser,
     firestoreDataset,
+    activeWeekConfig,
     isAuthorizedFirebase,
     hasFirestoreData,
     isLoadingFirestore,
@@ -237,6 +251,7 @@ export const TempTab: React.FC<TempTabProps> = ({
     reloadFromFirestore,
     removeLocalFirestoreDocs,
     syncOfflineQueueNow,
+    saveWeekConfig,
   } = useFirebase();
 
   const [uploadedDrRows, setUploadedDrRows] = useState<any[]>([]);
@@ -1242,6 +1257,13 @@ export const TempTab: React.FC<TempTabProps> = ({
         if (opnameMetricView === "idle") return [String(c.idle)];
         if (opnameMetricView === "pog") return [String(c.pog)];
         if (opnameMetricView === "updated_by") return [upd];
+        if (opnameMetricView === "weeks") {
+          const wTokens = WEEK_KEYS.filter((wk) => Boolean(c.weeks?.[wk])).map((wk) => {
+            const wc = c.weeks![wk]!;
+            return `${wk.toUpperCase()}: ${wc.in}/${wc.idle}/${wc.pog}`;
+          });
+          return wTokens.length > 0 ? wTokens : [`(Bulanan) ${c.in}/${c.idle}/${c.pog}`];
+        }
         return [`In: ${c.in} · Idle: ${c.idle} · POG: ${c.pog} · ${upd}`];
       }
       if (val === null || val === undefined || String(val).trim() === "") {
@@ -1267,7 +1289,13 @@ export const TempTab: React.FC<TempTabProps> = ({
             if (v && typeof v === "object" && "idle" in v) {
               const c = v as MonthlyOpnameCell;
               const upd = normalizeOpnameUpdatedBy(c.updated_by);
-              return `${c.in} ${c.idle} ${c.pog} ${upd}`.toLowerCase().includes(q);
+              const weeksText = c.weeks
+                ? WEEK_KEYS.map((wk) => {
+                    const wc = c.weeks?.[wk];
+                    return wc ? `${wk} ${wc.in} ${wc.idle} ${wc.pog} ${wc.visit_date || ""}` : "";
+                  }).join(" ")
+                : "";
+              return `${c.in} ${c.idle} ${c.pog} ${upd} ${weeksText}`.toLowerCase().includes(q);
             }
             const strVal = String(v ?? "").toLowerCase();
             const tooltipVal = (idTooltipMap[String(v)] || "").toLowerCase();
@@ -1296,6 +1324,14 @@ export const TempTab: React.FC<TempTabProps> = ({
           } else if (val && typeof val === "object" && "idle" in val) {
             const cell = val as MonthlyOpnameCell;
             const upd = normalizeOpnameUpdatedBy(cell.updated_by);
+            const weeksSummary = cell.weeks
+              ? WEEK_KEYS.filter((wk) => Boolean(cell.weeks?.[wk]))
+                  .map((wk) => {
+                    const wc = cell.weeks![wk]!;
+                    return `${wk}:${wc.in}/${wc.idle}/${wc.pog}`;
+                  })
+                  .join(" ")
+              : "";
             const cellStr =
               opnameMetricView === "in"
                 ? `${cell.in}`
@@ -1305,7 +1341,9 @@ export const TempTab: React.FC<TempTabProps> = ({
                     ? `${cell.pog}`
                     : opnameMetricView === "updated_by"
                       ? upd
-                      : `in:${cell.in} idle:${cell.idle} pog:${cell.pog} ${cell.in}/${cell.idle}/${cell.pog} ${upd}`;
+                      : opnameMetricView === "weeks"
+                        ? weeksSummary || `${cell.in}/${cell.idle}/${cell.pog}`
+                        : `in:${cell.in} idle:${cell.idle} pog:${cell.pog} ${cell.in}/${cell.idle}/${cell.pog} ${upd} ${weeksSummary}`;
             if (!cellStr.toLowerCase().includes(query)) return false;
           } else {
             const strVal = String(val ?? "-").toLowerCase();
@@ -2500,7 +2538,128 @@ export const TempTab: React.FC<TempTabProps> = ({
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
   const [pasteModalText, setPasteModalText] = useState("");
 
-  type FiscalMonthKey = (typeof FISCAL_MONTH_COLS)[number]["key"];
+  const [weekConfigModalOpen, setWeekConfigModalOpen] = useState(false);
+  const [weekConfigCropYear, setWeekConfigCropYear] = useState<string>("FY2026");
+  const [weekConfigSelectedMonth, setWeekConfigSelectedMonth] = useState<FiscalMonthKey>(() => {
+    const calIdx = new Date().getMonth();
+    const matched = FISCAL_MONTH_COLS.find((m) => m.mIdx === calIdx);
+    return matched ? matched.key : "apr";
+  });
+  const [weekConfigDraft, setWeekConfigDraft] = useState<WeekConfigFsDoc>(() =>
+    buildDefaultWeekConfig("FY2026"),
+  );
+  const [isSavingWeekConfig, setIsSavingWeekConfig] = useState(false);
+  const [weekConfigError, setWeekConfigError] = useState<string | null>(null);
+
+  const handleOpenWeekConfigModal = useCallback(
+    (cropYearOverride?: string) => {
+      const targetCrop = cropYearOverride || activeWeekConfig?.crop_year || "FY2026";
+      const existing =
+        (firestoreDataset?.week_configs || []).find(
+          (w) => w.doc_id === targetCrop || w.crop_year === targetCrop,
+        ) || (activeWeekConfig?.crop_year === targetCrop ? activeWeekConfig : null);
+      setWeekConfigCropYear(targetCrop);
+      setWeekConfigDraft(
+        existing ? normalizeWeekConfigDoc(existing, targetCrop) : buildDefaultWeekConfig(targetCrop),
+      );
+      setWeekConfigError(null);
+      setWeekConfigModalOpen(true);
+    },
+    [activeWeekConfig, firestoreDataset],
+  );
+
+  const handleChangeWeekConfigCropYear = useCallback(
+    (nextYear: string) => {
+      const existing = (firestoreDataset?.week_configs || []).find(
+        (w) => w.doc_id === nextYear || w.crop_year === nextYear,
+      );
+      setWeekConfigCropYear(nextYear);
+      setWeekConfigDraft(
+        existing ? normalizeWeekConfigDoc(existing, nextYear) : buildDefaultWeekConfig(nextYear),
+      );
+      setWeekConfigError(null);
+    },
+    [firestoreDataset],
+  );
+
+  const handleUpdateWeekRangeField = useCallback(
+    (monthKey: FiscalMonthKey, weekKey: WeekKey, bound: "start" | "end", value: string) => {
+      setWeekConfigError(null);
+      setWeekConfigDraft((prev) => ({
+        ...prev,
+        months: {
+          ...prev.months,
+          [monthKey]: {
+            ...prev.months[monthKey],
+            [weekKey]: {
+              ...prev.months[monthKey][weekKey],
+              [bound]: value,
+            },
+          },
+        },
+      }));
+    },
+    [],
+  );
+
+  const handleResetWeekMonthDefault = useCallback(
+    (monthKey: FiscalMonthKey) => {
+      setWeekConfigError(null);
+      const defMonth = getDefaultMonthWeekRanges(
+        getFiscalPeriodForMonth(monthKey, weekConfigCropYear),
+      );
+      setWeekConfigDraft((prev) => ({
+        ...prev,
+        months: {
+          ...prev.months,
+          [monthKey]: defMonth,
+        },
+      }));
+    },
+    [weekConfigCropYear],
+  );
+
+  const handleResetWeekYearDefault = useCallback(() => {
+    setWeekConfigError(null);
+    setWeekConfigDraft(buildDefaultWeekConfig(weekConfigCropYear));
+  }, [weekConfigCropYear]);
+
+  const handleSaveWeekConfig = useCallback(async () => {
+    for (const { key, label } of FISCAL_MONTH_COLS) {
+      const mCfg = weekConfigDraft.months[key];
+      for (const wk of WEEK_KEYS) {
+        const r = mCfg[wk];
+        if (!r?.start || !r?.end) {
+          setWeekConfigError(
+            `Tanggal mulai/selesai untuk ${label.toUpperCase()} (${wk.toUpperCase()}) tidak boleh kosong.`,
+          );
+          setWeekConfigSelectedMonth(key);
+          return;
+        }
+        if (r.end < r.start) {
+          setWeekConfigError(
+            `Tanggal selesai tidak boleh lebih awal dari tanggal mulai pada ${label.toUpperCase()} (${wk.toUpperCase()}).`,
+          );
+          setWeekConfigSelectedMonth(key);
+          return;
+        }
+      }
+    }
+    setIsSavingWeekConfig(true);
+    setWeekConfigError(null);
+    try {
+      await saveWeekConfig(weekConfigDraft);
+      setWeekConfigModalOpen(false);
+      showToast(
+        `Pengaturan rentang 4 minggu (${weekConfigDraft.crop_year}) berhasil disimpan ke Firestore.`,
+      );
+    } catch (err: any) {
+      setWeekConfigError(err?.message || "Gagal menyimpan pengaturan rentang minggu ke Firestore.");
+    } finally {
+      setIsSavingWeekConfig(false);
+    }
+  }, [weekConfigDraft, saveWeekConfig, showToast]);
+
   const defaultCarryoverMonths = useMemo<{
     source: FiscalMonthKey;
     target: FiscalMonthKey;
@@ -2658,15 +2817,26 @@ export const TempTab: React.FC<TempTabProps> = ({
 
   const buildEditRowDraft = useCallback((colKey: CollectionKey, row: any) => {
     if (colKey === "opname_logs") {
-      const months: Record<string, { in: string; idle: string; pog: string; updated_by: OpnameUpdatedBy }> = {};
+      const months: Record<
+        string,
+        {
+          in: string;
+          idle: string;
+          pog: string;
+          updated_by: OpnameUpdatedBy;
+          weeks?: Partial<Record<WeekKey, WeeklyOpnameCell>>;
+        }
+      > = {};
       FISCAL_MONTH_COLS.forEach(({ key }) => {
         const c = row[key];
+        const cleanWeeks = c?.weeks ? sanitizeWeeksMap(c.weeks) : undefined;
         months[key] = c
           ? {
               in: String(c.in ?? 0),
               idle: String(c.idle ?? 0),
               pog: String(c.pog ?? 0),
               updated_by: normalizeOpnameUpdatedBy(c.updated_by),
+              ...(cleanWeeks ? { weeks: cleanWeeks } : {}),
             }
           : { in: "", idle: "", pog: "", updated_by: "sales" };
       });
@@ -3374,11 +3544,13 @@ export const TempTab: React.FC<TempTabProps> = ({
                     String(cell.idle).trim() !== "" ||
                     String(cell.pog).trim() !== "")
                 ) {
+                  const cleanWeeks = cell.weeks ? sanitizeWeeksMap(cell.weeks) : undefined;
                   parsedMonths[key] = {
                     in: Number(cell.in) || 0,
                     idle: Number(cell.idle) || 0,
                     pog: Number(cell.pog) || 0,
                     updated_by: normalizeOpnameUpdatedBy(cell.updated_by),
+                    ...(cleanWeeks ? { weeks: cleanWeeks } : {}),
                   };
                 } else {
                   parsedMonths[key] = null;
@@ -4340,6 +4512,15 @@ export const TempTab: React.FC<TempTabProps> = ({
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    onClick={() => handleOpenWeekConfigModal("FY2026")}
+                    className="h-8 px-3 rounded-lg bg-sky-50 border border-sky-300 hover:bg-sky-100 text-sky-900 font-mono text-[11px] font-bold whitespace-nowrap cursor-pointer flex items-center gap-1.5"
+                    title="Atur tanggal mulai & selesai Minggu 1 s/d Minggu 4 secara manual per bulan"
+                  >
+                    <span className="material-symbols-outlined text-[14px]">date_range</span>
+                    Atur Minggu (W1–W4)
+                  </button>
+                  <button
+                    type="button"
                     disabled={scopedLogsBase.length === 0}
                     onClick={handleOpenCarryoverModal}
                     className="h-8 px-3 rounded-lg bg-violet-50 border border-violet-300 hover:bg-violet-100 text-violet-800 font-mono text-[11px] font-bold whitespace-nowrap cursor-pointer disabled:opacity-40 flex items-center gap-1.5"
@@ -4382,6 +4563,17 @@ export const TempTab: React.FC<TempTabProps> = ({
                   }`}
                 >
                   Semua (IN · IDLE · POG)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpnameMetricView("weeks")}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                    opnameMetricView === "weeks"
+                      ? "bg-sky-600 text-white shadow-2xs"
+                      : "text-sky-700 hover:bg-sky-50"
+                  }`}
+                >
+                  Per Minggu (W1–W4)
                 </button>
                 <button
                   type="button"
@@ -5304,34 +5496,103 @@ export const TempTab: React.FC<TempTabProps> = ({
                                 </td>
                               );
                             }
+                            if (opnameMetricView === "weeks") {
+                              const populatedWeeks = WEEK_KEYS.filter((wk) =>
+                                Boolean(cell.weeks?.[wk]),
+                              );
+                              return (
+                                <td
+                                  key={key}
+                                  className="py-2 px-2 border-l border-[#f4f2ff] whitespace-nowrap align-top"
+                                >
+                                  {populatedWeeks.length === 0 ? (
+                                    <div className="text-[10px] text-[#747687] bg-[#f9f8ff] px-2 py-1 rounded border border-[#e8e6fc]">
+                                      <span className="font-semibold text-[#434655]">Bulanan:</span>{" "}
+                                      in:{cell.in} · idl:{cell.idle} · pog:{cell.pog}
+                                    </div>
+                                  ) : (
+                                    <div className="flex flex-col gap-1">
+                                      {populatedWeeks.map((wk) => {
+                                        const wc = cell.weeks![wk]!;
+                                        return (
+                                          <div
+                                            key={wk}
+                                            className="flex items-center gap-1.5 text-[10px] bg-sky-50/70 px-1.5 py-0.5 rounded border border-sky-200/80"
+                                            title={
+                                              wc.visit_date
+                                                ? `Input ${wc.visit_date} (${wc.updated_by})`
+                                                : `Input ${wk.toUpperCase()} (${wc.updated_by})`
+                                            }
+                                          >
+                                            <span className="font-bold text-sky-800 uppercase">
+                                              {wk}
+                                            </span>
+                                            <span className="text-blue-700">+{wc.in}</span>
+                                            <span className="text-amber-700 font-bold">
+                                              s:{wc.idle}
+                                            </span>
+                                            <span className="text-emerald-700 font-bold">
+                                              p:{wc.pog}
+                                            </span>
+                                            {wc.visit_date && (
+                                              <span className="text-[#747687]">
+                                                ({wc.visit_date.slice(5)})
+                                              </span>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </td>
+                              );
+                            }
+                            const populatedWeeksCount = cell.weeks
+                              ? WEEK_KEYS.filter((wk) => Boolean(cell.weeks?.[wk]))
+                              : [];
                             return (
                               <td
                                 key={key}
                                 className="py-2 px-2.5 border-l border-[#f4f2ff] whitespace-nowrap"
                               >
-                                <div className="flex items-center justify-between gap-1.5 text-[10px] leading-tight bg-[#f9f8ff] px-2 py-1 rounded border border-[#e8e6fc]">
-                                  <span className="text-blue-700 font-semibold" title="Stock In (kg)">
-                                    in:{cell.in}
-                                  </span>
-                                  <span className="text-[#c0c2d4]">|</span>
-                                  <span className="text-amber-700 font-bold" title="Idle / Sisa Stok (kg)">
-                                    idle:{cell.idle}
-                                  </span>
-                                  <span className="text-[#c0c2d4]">|</span>
-                                  <span className="text-emerald-700 font-bold" title="POG / Terserap (kg)">
-                                    pog:{cell.pog}
-                                  </span>
-                                  <span className="text-[#c0c2d4]">|</span>
-                                  <span
-                                    className={`px-1 py-0.2 rounded font-bold uppercase ${
-                                      updRole === "admin"
-                                        ? "bg-violet-100 text-violet-700"
-                                        : "bg-teal-100 text-teal-700"
-                                    }`}
-                                    title="Diupdate oleh (admin / sales)"
-                                  >
-                                    {updRole}
-                                  </span>
+                                <div className="flex flex-col gap-1">
+                                  <div className="flex items-center justify-between gap-1.5 text-[10px] leading-tight bg-[#f9f8ff] px-2 py-1 rounded border border-[#e8e6fc]">
+                                    <span className="text-blue-700 font-semibold" title="Stock In (kg)">
+                                      in:{cell.in}
+                                    </span>
+                                    <span className="text-[#c0c2d4]">|</span>
+                                    <span className="text-amber-700 font-bold" title="Idle / Sisa Stok (kg)">
+                                      idle:{cell.idle}
+                                    </span>
+                                    <span className="text-[#c0c2d4]">|</span>
+                                    <span className="text-emerald-700 font-bold" title="POG / Terserap (kg)">
+                                      pog:{cell.pog}
+                                    </span>
+                                    <span className="text-[#c0c2d4]">|</span>
+                                    <span
+                                      className={`px-1 py-0.2 rounded font-bold uppercase ${
+                                        updRole === "admin"
+                                          ? "bg-violet-100 text-violet-700"
+                                          : "bg-teal-100 text-teal-700"
+                                      }`}
+                                      title="Diupdate oleh (admin / sales)"
+                                    >
+                                      {updRole}
+                                    </span>
+                                  </div>
+                                  {populatedWeeksCount.length > 0 && (
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      {populatedWeeksCount.map((wk) => (
+                                        <span
+                                          key={wk}
+                                          className="px-1.5 py-0.2 rounded bg-sky-50 border border-sky-200 text-sky-800 text-[9px] font-bold uppercase"
+                                          title={`${wk.toUpperCase()} · In: ${cell.weeks?.[wk]?.in ?? 0} | Idle: ${cell.weeks?.[wk]?.idle ?? 0} | POG: ${cell.weeks?.[wk]?.pog ?? 0}`}
+                                        >
+                                          {wk}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
                                 </div>
                               </td>
                             );
@@ -7257,6 +7518,218 @@ export const TempTab: React.FC<TempTabProps> = ({
                     ? "Menyalin ke Firestore..."
                     : `Salin ${carryoverPreview.eligibleItems.length} Lot ke ${carryoverTargetMonth.toUpperCase()}`}
                 </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {weekConfigModalOpen && (
+        <div className="fixed inset-0 z-[106] flex items-center justify-center bg-[#181a2c]/45 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="w-full max-w-2xl rounded-2xl bg-white border border-[#e0e0fa] shadow-2xl overflow-hidden my-auto">
+            <div className="px-5 py-4 bg-sky-50/90 border-b border-sky-200 flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="material-symbols-outlined text-sky-700 text-[20px] shrink-0">
+                  date_range
+                </span>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-[#181a2c]">
+                    Pengaturan Rentang 4 Minggu Manual (W1–W4)
+                  </h3>
+                  <p className="text-[11px] text-sky-900">
+                    Tentukan tanggal mulai &amp; selesai per minggu. Setiap bulan tepat memiliki 4 minggu (boleh lebih dari 7 hari per minggu).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isSavingWeekConfig}
+                onClick={() => setWeekConfigModalOpen(false)}
+                className="text-[#747687] hover:text-[#181a2c] text-sm font-bold cursor-pointer px-2 py-1 disabled:opacity-40"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-wide text-[#434655] mb-1">
+                    Crop Year
+                  </label>
+                  <select
+                    value={weekConfigCropYear}
+                    disabled={isSavingWeekConfig}
+                    onChange={(e) => handleChangeWeekConfigCropYear(e.target.value)}
+                    className="h-9 w-full rounded-xl border border-[#d6d8f5] bg-[#fafbff] px-3 font-mono text-xs font-bold text-[#181a2c] outline-none focus:border-sky-600 cursor-pointer"
+                  >
+                    {Array.from(new Set([...opnameCropYearOptions, "FY2026", "FY2027"])).map((cy) => (
+                      <option key={cy} value={cy}>
+                        {cy}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-wide text-[#434655] mb-1">
+                    Pilih Bulan
+                  </label>
+                  <select
+                    value={weekConfigSelectedMonth}
+                    disabled={isSavingWeekConfig}
+                    onChange={(e) => {
+                      setWeekConfigError(null);
+                      setWeekConfigSelectedMonth(e.target.value as FiscalMonthKey);
+                    }}
+                    className="h-9 w-full rounded-xl border border-sky-300 bg-sky-50/50 px-3 font-mono text-xs font-bold text-sky-950 outline-none focus:border-sky-600 cursor-pointer"
+                  >
+                    {FISCAL_MONTH_COLS.map((m) => (
+                      <option key={m.key} value={m.key}>
+                        {m.key.toUpperCase()} ({getFiscalPeriodForMonth(m.key, weekConfigCropYear)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-[#e0e0fa] overflow-hidden">
+                <div className="px-4 py-2.5 bg-[#f8f7ff] border-b border-[#e0e0fa] flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#181a2c] font-mono">
+                    {weekConfigSelectedMonth.toUpperCase()} ·{" "}
+                    {getFiscalPeriodForMonth(weekConfigSelectedMonth, weekConfigCropYear)} (4 Minggu)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isSavingWeekConfig}
+                    onClick={() => handleResetWeekMonthDefault(weekConfigSelectedMonth)}
+                    className="text-[11px] font-semibold text-sky-700 hover:text-sky-900 hover:underline cursor-pointer"
+                  >
+                    Reset Default Bulan Ini
+                  </button>
+                </div>
+
+                <div className="divide-y divide-[#eff0fc]">
+                  {WEEK_KEYS.map((wk, idx) => {
+                    const range = weekConfigDraft.months[weekConfigSelectedMonth]?.[wk] || {
+                      start: "",
+                      end: "",
+                    };
+                    const daysCount = getWeekRangeDayCount(range);
+                    const isInvalidRange = Boolean(range.start && range.end && range.end < range.start);
+                    return (
+                      <div
+                        key={wk}
+                        className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white"
+                      >
+                        <div className="min-w-[140px]">
+                          <div className="flex items-center gap-2">
+                            <span className="inline-flex items-center justify-center px-2 py-0.5 rounded-md bg-sky-100 text-sky-900 font-mono text-xs font-bold uppercase">
+                              {wk}
+                            </span>
+                            <span className="text-xs font-semibold text-[#181a2c]">
+                              Minggu {idx + 1}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#747687] mt-0.5 font-mono">
+                            {isInvalidRange ? (
+                              <span className="text-red-600 font-bold">Tanggal tidak valid</span>
+                            ) : daysCount > 0 ? (
+                              <span>
+                                {formatWeekRangeShort(range)} ({daysCount} hari)
+                              </span>
+                            ) : (
+                              "Pilih rentang"
+                            )}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div>
+                            <label className="block text-[10px] font-bold uppercase text-[#747687] mb-0.5">
+                              Dari Tanggal
+                            </label>
+                            <input
+                              type="date"
+                              value={range.start}
+                              disabled={isSavingWeekConfig}
+                              onChange={(e) =>
+                                handleUpdateWeekRangeField(
+                                  weekConfigSelectedMonth,
+                                  wk,
+                                  "start",
+                                  e.target.value,
+                                )
+                              }
+                              className="h-8 rounded-lg border border-[#d6d8f5] bg-[#fafbff] px-2.5 font-mono text-xs text-[#181a2c] outline-none focus:border-sky-600"
+                            />
+                          </div>
+                          <span className="text-xs font-bold text-[#747687] pt-4">→</span>
+                          <div>
+                            <label className="block text-[10px] font-bold uppercase text-[#747687] mb-0.5">
+                              Sampai Tanggal
+                            </label>
+                            <input
+                              type="date"
+                              value={range.end}
+                              disabled={isSavingWeekConfig}
+                              onChange={(e) =>
+                                handleUpdateWeekRangeField(
+                                  weekConfigSelectedMonth,
+                                  wk,
+                                  "end",
+                                  e.target.value,
+                                )
+                              }
+                              className="h-8 rounded-lg border border-[#d6d8f5] bg-[#fafbff] px-2.5 font-mono text-xs text-[#181a2c] outline-none focus:border-sky-600"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-[#f4f2ff]/60 border border-[#e0e0fa] px-3 py-2 text-[11px] text-[#434655] leading-relaxed">
+                Contoh: Jika bulan memiliki 31 hari, Anda dapat mengatur <strong>W4</strong> menjadi tanggal{" "}
+                <strong>22 s/d 31 (10 hari)</strong>, atau mengatur tanggal lintas bulan sesuai jadwal cut-off tim.
+                Sales tetap melihat hanya <strong>4 minggu (W1–W4)</strong> per bulan.
+              </div>
+
+              {weekConfigError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700">
+                  {weekConfigError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isSavingWeekConfig}
+                  onClick={handleResetWeekYearDefault}
+                  className="h-9 px-3 rounded-xl bg-white border border-[#e0e0fa] hover:bg-[#f4f2ff] text-[#434655] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Reset Default 1 Tahun
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isSavingWeekConfig}
+                    onClick={() => setWeekConfigModalOpen(false)}
+                    className="h-9 px-4 rounded-xl bg-white border border-[#e0e0fa] hover:bg-[#f4f2ff] text-[#434655] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingWeekConfig}
+                    onClick={handleSaveWeekConfig}
+                    className="h-9 px-4 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold cursor-pointer disabled:opacity-45 flex items-center gap-1.5"
+                  >
+                    <span className="material-symbols-outlined text-[15px]">save</span>
+                    {isSavingWeekConfig ? "Menyimpan..." : "Simpan Jadwal Minggu"}
+                  </button>
+                </div>
               </div>
             </div>
           </div>

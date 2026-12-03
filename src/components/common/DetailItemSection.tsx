@@ -7,6 +7,13 @@ import {
 } from "../../utils/formatters";
 import { getResolvedPic } from "../../utils/hierarchy";
 
+import {
+  sanitizeWeeksMap,
+  WEEK_KEYS,
+  type FiscalMonthKey,
+  type WeekKey,
+} from "../../utils/firestoreNormalization";
+
 interface DetailItemSectionProps {
   items: any[];
   onEdit: (item: any) => void;
@@ -19,6 +26,8 @@ interface DetailItemSectionProps {
   category?: string;
   kiosks?: any[];
   filterBelowMonth?: string;
+  activeInputMonthKey?: FiscalMonthKey;
+  activeInputWeekKey?: WeekKey;
 }
 
 export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
@@ -33,6 +42,8 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
   category,
   kiosks = [],
   filterBelowMonth = "All",
+  activeInputMonthKey,
+  activeInputWeekKey,
 }) => {
   const getConditionBadge = (cond: any) => {
     const condition = String(cond).toLowerCase();
@@ -70,6 +81,11 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
   const resolvedFilterIdx = resolveMonthIdxFromFilter(filterBelowMonth);
   const currentMonthIdx =
     resolvedFilterIdx !== -1 ? resolvedFilterIdx : new Date().getMonth();
+  const displayMonthKey = (
+    resolvedFilterIdx !== -1
+      ? MONTH_KEYS[resolvedFilterIdx]
+      : activeInputMonthKey || MONTH_KEYS[new Date().getMonth()]
+  ) as FiscalMonthKey;
   const prevMonthIdx = currentMonthIdx === 0 ? 11 : currentMonthIdx - 1;
   const prevMonthKey = MONTH_KEYS[prevMonthIdx];
 
@@ -208,6 +224,43 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {(() => {
+                  const weeksMap = sanitizeWeeksMap(item[`weeks_${displayMonthKey}`]);
+                  if (!weeksMap) return null;
+                  return (
+                    <div className="grid grid-cols-4 gap-1.5 pt-2 border-t border-[#edecff]/80">
+                      {WEEK_KEYS.map((wk) => {
+                        const wc = weeksMap[wk];
+                        const isTargetWk = activeInputWeekKey === wk && displayMonthKey === activeInputMonthKey;
+                        return (
+                          <div
+                            key={wk}
+                            className={`rounded-lg px-2 py-1 border text-center ${
+                              wc
+                                ? "bg-white border-emerald-200"
+                                : isTargetWk
+                                  ? "bg-[#f4f2ff] border-primary/30"
+                                  : "bg-[#f8f7fc] border-[#edecff]/70"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between text-[8.5px] font-bold uppercase">
+                              <span className={wc ? "text-emerald-700" : "text-[#8E94B7]"}>
+                                {wk.toUpperCase()}
+                              </span>
+                              {wc && wc.pog > 0 && (
+                                <span className="text-primary">-{wc.pog}</span>
+                              )}
+                            </div>
+                            <p className="text-[10px] font-extrabold text-[#181a2c] leading-tight mt-0.5">
+                              {wc ? `${wc.idle} Kg` : "—"}
+                            </p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
             );
           })

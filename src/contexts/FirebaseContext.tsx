@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   auth,
@@ -18,16 +18,22 @@ import {
   LAST_SYNC_STORAGE_KEY,
   migrateNormalizedDatasetToFirestore,
   saveBatchActivityToFirestore,
+  saveWeekConfigFirestore,
 } from "../services/firestoreDb";
 import {
+  buildDefaultWeekConfig,
   buildNormalizedCollections,
   FISCAL_MONTH_COLS,
   normalizeOpnameUpdatedBy,
+  normalizeWeekConfigDoc,
+  rollupMonthCellFromWeeks,
+  sanitizeWeeksMap,
   toIsoDateStr,
   toStrictDivision,
   toValidDocId,
   type MonthlyOpnameCell,
   type NormalizedDataset,
+  type WeekConfigFsDoc,
 } from "../utils/firestoreNormalization";
 import { customFetch } from "../utils/api";
 import { waitIfLiveStressSignal } from "../utils/liveStress";
@@ -83,6 +89,8 @@ interface FirebaseContextValue {
   }) => void;
   syncOfflineQueueNow: () => Promise<{ synced: number; failed: number }>;
   retryFirestoreSync: () => void;
+  activeWeekConfig: WeekConfigFsDoc;
+  saveWeekConfig: (config: WeekConfigFsDoc) => Promise<WeekConfigFsDoc>;
 }
 
 const EMPTY_DATASET: NormalizedDataset = {
@@ -92,6 +100,7 @@ const EMPTY_DATASET: NormalizedDataset = {
   lots: [],
   dr_shipments: [],
   opname_logs: [],
+  week_configs: [],
 };
 
 const FirebaseContext = createContext<FirebaseContextValue | null>(null);
@@ -363,13 +372,37 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           FISCAL_MONTH_COLS.forEach(({ key }) => {
             const isEditedMonth = Boolean(item[`edited_${key}`]);
             const val = Number(item[key]);
+            const itemWeeks = sanitizeWeeksMap(item[`weeks_${key}`]);
+            const prevCell = existingLog?.[key];
+            const existingWeeks = sanitizeWeeksMap(prevCell?.weeks);
+            const mergedWeeks = sanitizeWeeksMap({
+              ...(existingWeeks || {}),
+              ...(itemWeeks || {}),
+            });
             const hasVal =
               item[key] !== undefined &&
               item[key] !== null &&
               String(item[key]).trim() !== "" &&
-              (val > 0 || isEditedMonth);
-            const prevCell = existingLog?.[key];
-            if (hasVal || prevCell) {
+              (val > 0 || isEditedMonth || Boolean(itemWeeks));
+
+            if (hasVal || prevCell || mergedWeeks) {
+              const updSource =
+                item[`upd_${key}`] !== undefined && String(item[`upd_${key}`]).trim() !== ""
+                  ? item[`upd_${key}`]
+                  : prevCell?.updated_by;
+
+              if (mergedWeeks && (itemWeeks || (!hasVal && existingWeeks))) {
+                const rolled = rollupMonthCellFromWeeks(
+                  mergedWeeks,
+                  normalizeOpnameUpdatedBy(updSource),
+                );
+                if (rolled) {
+                  monthPayload[key] = rolled;
+                  prevVal = rolled.idle;
+                  return;
+                }
+              }
+
               const qty = hasVal ? Math.max(0, val) : Math.max(0, prevCell?.idle || 0);
               const inKg =
                 isEditedMonth && item[`in_${key}`] !== undefined
@@ -385,15 +418,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   : prevVal !== null && qty < prevVal
                     ? prevVal - qty
                     : 0;
-              const updSource =
-                item[`upd_${key}`] !== undefined && String(item[`upd_${key}`]).trim() !== ""
-                  ? item[`upd_${key}`]
-                  : prevCell?.updated_by;
               monthPayload[key] = {
                 in: inKg,
                 idle: qty,
                 pog: pogKg,
                 updated_by: normalizeOpnameUpdatedBy(updSource),
+                ...(mergedWeeks ? { weeks: mergedWeeks } : {}),
               };
               prevVal = qty;
             } else {
@@ -737,6 +767,31 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setAuthError(null);
   }, []);
 
+  const activeWeekConfig = useMemo<WeekConfigFsDoc>(() => {
+    const configs = firestoreDataset?.week_configs || [];
+    const matched = configs.find((c) => c.crop_year === "FY2026" || c.doc_id === "FY2026") || configs[0];
+    return matched ? normalizeWeekConfigDoc(matched) : buildDefaultWeekConfig("FY2026");
+  }, [firestoreDataset?.week_configs]);
+
+  const saveWeekConfig = useCallback(async (config: WeekConfigFsDoc): Promise<WeekConfigFsDoc> => {
+    const current = auth.currentUser;
+    const saved = await saveWeekConfigFirestore(current, config);
+    setFirestoreDataset((prev) => {
+      const base = prev || EMPTY_DATASET;
+      const prevConfigs = [...(base.week_configs || [])];
+      const idx = prevConfigs.findIndex(
+        (c) => c.doc_id === saved.doc_id || c.crop_year === saved.crop_year,
+      );
+      if (idx >= 0) prevConfigs[idx] = saved;
+      else prevConfigs.push(saved);
+      return {
+        ...base,
+        week_configs: prevConfigs,
+      };
+    });
+    return saved;
+  }, []);
+
   const hasFirestoreData = Boolean(
     firestoreDataset &&
       (firestoreDataset.employees.length > 0 ||
@@ -778,6 +833,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         applyLocalActivityPatch,
         syncOfflineQueueNow,
         retryFirestoreSync,
+        activeWeekConfig,
+        saveWeekConfig,
       }}
     >
       {children}

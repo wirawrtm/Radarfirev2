@@ -11,6 +11,7 @@ import { AdvantaLogo } from "../AdvantaLogo";
 import { UserIcon } from "../UserIcon";
 import {
   INDO_MONTHS,
+  MONTH_KEYS,
   DEFAULT_ACCESS_RULES,
   DEFAULT_POSITIONS,
   resolveMonthIdxFromFilter,
@@ -54,8 +55,19 @@ import type { OverviewDimension } from "./tabs/OverviewTab";
 import { useFirebase } from "../contexts/FirebaseContext";
 import {
   buildNormalizedCollections,
+  formatWeekRangeShort,
+  getTodayIsoLocal,
+  getWeekRangeDayCount,
+  getWeekRangesForMonth,
   hydrateDashboardFromNormalized,
+  resolveMonthAndWeekFromDate,
+  rollupMonthCellFromWeeks,
+  sanitizeWeeksMap,
   toValidDocId,
+  WEEK_KEYS,
+  type FiscalMonthKey,
+  type WeeklyOpnameCell,
+  type WeekKey,
 } from "../utils/firestoreNormalization";
 import {
   consolidateOpnameMonthFirestore,
@@ -215,7 +227,16 @@ const Dashboard = ({
     applyLocalActivityPatch,
     syncOfflineQueueNow,
     retryFirestoreSync,
+    activeWeekConfig,
   } = useFirebase();
+  const [selectedVisitDate, setSelectedVisitDate] = useState<string>(() => getTodayIsoLocal());
+  const [selectedWeekOverride, setSelectedWeekOverride] = useState<WeekKey | null>(null);
+  const resolvedCalendarPeriod = useMemo(
+    () => resolveMonthAndWeekFromDate(selectedVisitDate, activeWeekConfig),
+    [selectedVisitDate, activeWeekConfig],
+  );
+  const effectiveInputMonthKey = resolvedCalendarPeriod.monthKey;
+  const effectiveInputWeekKey = selectedWeekOverride || resolvedCalendarPeriod.weekKey;
   const [copiedBannerRules, setCopiedBannerRules] = useState(false);
 
   const [employees, setEmployees] = useState<any[]>([]);
@@ -1916,32 +1937,38 @@ const Dashboard = ({
         cleanForMatch(item.hybrid) === cleanForMatch(cleanHybrid),
     );
 
+    const targetMonthKey = effectiveInputMonthKey;
+    const targetWeekKey = effectiveInputWeekKey;
+    const visitDateStr = selectedVisitDate || getTodayIsoLocal();
+
+    const getPriorBalanceForWeek = (item: any): number => {
+      const weeksMap = sanitizeWeeksMap(item?.[`weeks_${targetMonthKey}`]);
+      const curWkIdx = WEEK_KEYS.indexOf(targetWeekKey);
+      if (weeksMap && curWkIdx > 0) {
+        for (let i = curWkIdx - 1; i >= 0; i--) {
+          const wk = WEEK_KEYS[i];
+          if (weeksMap[wk]) return safeParseFloat(weeksMap[wk]!.idle);
+        }
+      }
+      const curFiscalIdx = FISCAL_MONTH_COLS.indexOf(targetMonthKey as any);
+      for (let i = curFiscalIdx - 1; i >= 0; i--) {
+        const mk = FISCAL_MONTH_COLS[i];
+        if (item?.[`has_${mk}`]) {
+          return safeParseFloat(item[mk]);
+        }
+      }
+      const calIdx = MONTH_KEYS.indexOf(targetMonthKey);
+      const prevCalIdx = calIdx <= 0 ? 11 : calIdx - 1;
+      const prevCalKey = MONTH_KEYS[prevCalIdx];
+      return item?.[prevCalKey] !== undefined ? safeParseFloat(item[prevCalKey]) : 0;
+    };
+
     if (existingItemIndex !== -1) {
       setWorkingData((prev) =>
         prev.map((item, index) => {
           if (index === existingItemIndex) {
-            const nQty = safeParseFloat(qty);
-            const monthsKeys = [
-              "jan",
-              "feb",
-              "mar",
-              "apr",
-              "mei",
-              "jun",
-              "jul",
-              "ags",
-              "sep",
-              "okt",
-              "nov",
-              "des",
-            ];
-            const currentMonthIdx = new Date().getMonth();
-            const currentMonthKey = monthsKeys[currentMonthIdx];
-            const prevMonthIdx =
-              currentMonthIdx === 0 ? 11 : currentMonthIdx - 1;
-            const prevMonthKey = monthsKeys[prevMonthIdx];
-            const prevVal =
-              item[prevMonthKey] !== undefined ? safeParseFloat(item[prevMonthKey]) : 0;
+            const nQty = Math.max(0, safeParseFloat(qty));
+            const prevVal = getPriorBalanceForWeek(item);
 
             let cond = "tetap";
             if (prevVal === 0) {
@@ -1952,47 +1979,61 @@ const Dashboard = ({
               else cond = "tetap";
             }
 
+            const existingWeeks = sanitizeWeeksMap(item[`weeks_${targetMonthKey}`]) || {};
+            const weekCell: WeeklyOpnameCell = {
+              in: nQty > prevVal ? Number((nQty - prevVal).toFixed(4)) : 0,
+              idle: nQty,
+              pog: nQty < prevVal ? Number((prevVal - nQty).toFixed(4)) : 0,
+              visit_date: visitDateStr,
+              updated_by: "sales",
+            };
+            const mergedWeeks = sanitizeWeeksMap({
+              ...existingWeeks,
+              [targetWeekKey]: weekCell,
+            });
+            const rolled =
+              rollupMonthCellFromWeeks(mergedWeeks, "sales") || {
+                in: weekCell.in,
+                idle: nQty,
+                pog: weekCell.pog,
+                updated_by: "sales" as const,
+                weeks: { [targetWeekKey]: weekCell },
+              };
+
             return {
               ...item,
-              stock: nQty,
+              stock: rolled.idle,
               condition: cond,
               isEdited: true,
               user: userData.name,
               timestamp: getCurrentTimestamp(),
-              [currentMonthKey]: nQty,
-              [`in_${currentMonthKey}`]: nQty > prevVal ? nQty - prevVal : 0,
-              [`pog_${currentMonthKey}`]: nQty < prevVal ? prevVal - nQty : 0,
-              [`has_${currentMonthKey}`]: true,
-              [`edited_${currentMonthKey}`]: true,
-              [`upd_${currentMonthKey}`]: "sales",
+              [targetMonthKey]: rolled.idle,
+              [`in_${targetMonthKey}`]: rolled.in,
+              [`pog_${targetMonthKey}`]: rolled.pog,
+              [`has_${targetMonthKey}`]: true,
+              [`edited_${targetMonthKey}`]: true,
+              [`upd_${targetMonthKey}`]: rolled.updated_by,
+              [`weeks_${targetMonthKey}`]: rolled.weeks,
             };
           }
           return item;
         }),
       );
     } else {
-      const monthsKeys = [
-        "jan",
-        "feb",
-        "mar",
-        "apr",
-        "mei",
-        "jun",
-        "jul",
-        "ags",
-        "sep",
-        "okt",
-        "nov",
-        "des",
-      ];
-      const currentMonthKey = monthsKeys[new Date().getMonth()];
       const resolvedCategory = getValidCategory(
         undefined,
         undefined,
         selectedKiosk,
         workingCategoryMap,
       );
-      const initQty = safeParseFloat(qty);
+      const initQty = Math.max(0, safeParseFloat(qty));
+      const initialWeekCell: WeeklyOpnameCell = {
+        in: initQty,
+        idle: initQty,
+        pog: 0,
+        visit_date: visitDateStr,
+        updated_by: "sales",
+      };
       const newItem = {
         id: "local_" + Date.now(),
         lot: cleanLot,
@@ -2009,12 +2050,13 @@ const Dashboard = ({
         user: userData.name,
         timestamp: getCurrentTimestamp(),
         category: resolvedCategory,
-        [currentMonthKey]: initQty,
-        [`in_${currentMonthKey}`]: initQty,
-        [`pog_${currentMonthKey}`]: 0,
-        [`has_${currentMonthKey}`]: true,
-        [`edited_${currentMonthKey}`]: true,
-        [`upd_${currentMonthKey}`]: "sales",
+        [targetMonthKey]: initQty,
+        [`in_${targetMonthKey}`]: initQty,
+        [`pog_${targetMonthKey}`]: 0,
+        [`has_${targetMonthKey}`]: true,
+        [`edited_${targetMonthKey}`]: true,
+        [`upd_${targetMonthKey}`]: "sales",
+        [`weeks_${targetMonthKey}`]: { [targetWeekKey]: initialWeekCell },
       };
       setWorkingData((prev) => [newItem, ...prev]);
     }
@@ -2032,24 +2074,16 @@ const Dashboard = ({
   };
 
   const handleEditLocal = (id, newQty, updatedFields = {}) => {
-    const monthsKeys = [
-      "jan",
-      "feb",
-      "mar",
-      "apr",
-      "mei",
-      "jun",
-      "jul",
-      "ags",
-      "sep",
-      "okt",
-      "nov",
-      "des",
-    ];
-    const currentMonthIdx = new Date().getMonth();
-    const currentMonthKey = monthsKeys[currentMonthIdx];
-    const prevMonthIdx = currentMonthIdx === 0 ? 11 : currentMonthIdx - 1;
-    const prevMonthKey = monthsKeys[prevMonthIdx];
+    const targetMonthKey =
+      ((updatedFields as any)?._targetMonthKey as FiscalMonthKey | undefined) ||
+      effectiveInputMonthKey;
+    const calIdx = MONTH_KEYS.indexOf(targetMonthKey);
+    const prevMonthIdx = calIdx <= 0 ? 11 : calIdx - 1;
+    const prevMonthKey = MONTH_KEYS[prevMonthIdx];
+
+    const cleanUpdatedFields: Record<string, any> = { ...(updatedFields || {}) };
+    delete cleanUpdatedFields._targetMonthKey;
+    delete cleanUpdatedFields._targetWeekKey;
 
     setWorkingData((prev) =>
       prev.map((item) => {
@@ -2057,17 +2091,16 @@ const Dashboard = ({
           const nQty = Math.max(0, safeParseFloat(newQty));
           let prevVal =
             item[prevMonthKey] !== undefined ? safeParseFloat(item[prevMonthKey]) : 0;
-          const fiscalOrder = ["apr", "mei", "jun", "jul", "ags", "sep", "okt", "nov", "des", "jan", "feb", "mar"];
-          const curFiscalIdx = fiscalOrder.indexOf(currentMonthKey);
+          const curFiscalIdx = FISCAL_MONTH_COLS.indexOf(targetMonthKey as any);
           for (let i = curFiscalIdx - 1; i >= 0; i--) {
-            const mk = fiscalOrder[i];
+            const mk = FISCAL_MONTH_COLS[i];
             if (item[`has_${mk}`]) {
               prevVal = safeParseFloat(item[mk]);
               break;
             }
           }
-          const explicitIn = (updatedFields as any)?.[`in_${currentMonthKey}`];
-          const explicitOut = (updatedFields as any)?.[`pog_${currentMonthKey}`];
+          const explicitIn = cleanUpdatedFields[`in_${targetMonthKey}`];
+          const explicitOut = cleanUpdatedFields[`pog_${targetMonthKey}`];
 
           let cond = "tetap";
           if (typeof explicitIn === "number" || typeof explicitOut === "number") {
@@ -2086,21 +2119,21 @@ const Dashboard = ({
             else cond = "tetap";
           }
           const resolvedCategory = getValidCategory(
-            item.category || (updatedFields as any).category,
+            item.category || cleanUpdatedFields.category,
             undefined,
-            item.kiosk || (updatedFields as any).kiosk,
+            item.kiosk || cleanUpdatedFields.kiosk,
             workingCategoryMap,
           );
           return {
             ...item,
-            ...updatedFields,
+            ...cleanUpdatedFields,
             category: resolvedCategory,
             stock: nQty,
             condition: cond,
             isEdited: true,
             user: userData.name,
             timestamp: getCurrentTimestamp(),
-            [currentMonthKey]: nQty,
+            [targetMonthKey]: nQty,
           };
         }
         return item;
@@ -3811,6 +3844,81 @@ const Dashboard = ({
     teamMembers,
     teamAreas,
     workingCategoryMap,
+  ]);
+
+  const weeklyProgressReport = useMemo(() => {
+    const resolvedIdx =
+      filterBelowMonth && filterBelowMonth !== "All"
+        ? resolveMonthIdxFromFilter(filterBelowMonth)
+        : -1;
+    const monthKey = (
+      resolvedIdx !== -1 ? MONTH_KEYS[resolvedIdx] : effectiveInputMonthKey
+    ) as FiscalMonthKey;
+    const calIdx = MONTH_KEYS.indexOf(monthKey);
+    const monthLabel =
+      filterBelowMonth && filterBelowMonth !== "All"
+        ? formatShortMonthLabel(filterBelowMonth)
+        : INDO_MONTHS[calIdx] || monthKey.toUpperCase();
+    const weekRanges = getWeekRangesForMonth(monthKey, activeWeekConfig);
+
+    const scopedOverviewRows = pogDataOverviewFiltered;
+    const totalKiosks = overviewStats.totalKiosks || 0;
+    let hasWeeklyData = false;
+
+    const weeks = WEEK_KEYS.map((wk) => {
+      let stockIn = 0;
+      let idle = 0;
+      let pog = 0;
+      let lotCount = 0;
+      const visitedKiosksSet = new Set<string>();
+
+      scopedOverviewRows.forEach((pogItem) => {
+        const row = pogItem.latestRow || {};
+        const weeksMap = sanitizeWeeksMap(row[`weeks_${monthKey}`]);
+        const wc = weeksMap?.[wk];
+        if (!wc) return;
+        hasWeeklyData = true;
+        lotCount += 1;
+        stockIn += safeParseFloat(wc.in);
+        idle += safeParseFloat(wc.idle);
+        pog += safeParseFloat(wc.pog);
+        const kioskKey = pogItem.partner_id
+          ? String(pogItem.partner_id)
+          : cleanForMatch(pogItem.kiosk || "");
+        if (kioskKey) visitedKiosksSet.add(kioskKey);
+      });
+
+      const visitedKiosks = visitedKiosksSet.size;
+      const completionPct =
+        totalKiosks > 0 ? Math.min(100, Math.round((visitedKiosks / totalKiosks) * 100)) : 0;
+
+      return {
+        weekKey: wk,
+        weekLabel: wk.toUpperCase(),
+        rangeLabel: formatWeekRangeShort(weekRanges[wk]),
+        daysCount: getWeekRangeDayCount(weekRanges[wk]),
+        stockIn,
+        idle,
+        pog,
+        visitedKiosks,
+        lotCount,
+        completionPct,
+      };
+    });
+
+    return {
+      monthKey,
+      monthLabel,
+      totalKiosks,
+      hasWeeklyData,
+      weeks,
+    };
+  }, [
+    filterBelowMonth,
+    effectiveInputMonthKey,
+    activeWeekConfig,
+    pogDataOverviewFiltered,
+    overviewStats.totalKiosks,
   ]);
 
   const topKiosksData = useMemo(() => {
@@ -6769,6 +6877,7 @@ const Dashboard = ({
             selectedClusters={selectedClusters}
             setSelectedClusters={setSelectedClusters}
             grandTotalStats={grandTotalStats}
+            weeklyProgressReport={weeklyProgressReport}
           />
         )}
 
@@ -6812,6 +6921,15 @@ const Dashboard = ({
             isActionLoading={isActionLoading}
             isScannerOpen={isScannerOpen}
             setIsScannerOpen={setIsScannerOpen}
+            activeWeekConfig={activeWeekConfig}
+            selectedVisitDate={selectedVisitDate}
+            onChangeVisitDate={(d) => {
+              setSelectedVisitDate(d);
+              setSelectedWeekOverride(null);
+            }}
+            activeInputMonthKey={effectiveInputMonthKey}
+            activeInputWeekKey={effectiveInputWeekKey}
+            onSelectWeekKey={(wk) => setSelectedWeekOverride(wk)}
           />
         )}
 
