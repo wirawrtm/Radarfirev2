@@ -181,13 +181,6 @@ export const EditModal: React.FC<EditModalProps> = ({
   const isDeficit = rawTotalStock < 0;
   const calculatedTotalStock = Math.max(0, Number(rawTotalStock.toFixed(4)));
 
-  const handleDateChange = (nextDate: string) => {
-    setVisitDate(nextDate);
-    const resolved = resolveMonthAndWeekFromDate(nextDate, activeWeekConfig);
-    setTargetMonthKey(resolved.monthKey);
-    setSelectedWeek(resolved.weekKey);
-  };
-
   const handleSaveClick = () => {
     if (isSaving || isInvalidIn || isInvalidOut || isDeficit) return;
 
@@ -290,54 +283,22 @@ export const EditModal: React.FC<EditModalProps> = ({
             </div>
           </div>
 
-          {/* Pilih Minggu Target (W1-W4) & Tanggal Kunjungan */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-[10px] text-[#8E94B7] font-bold uppercase tracking-wider ml-1">
-                Target Minggu ({targetMonthKey.toUpperCase()})
-              </label>
-              <input
-                type="date"
-                value={visitDate}
-                onChange={(e) => handleDateChange(e.target.value)}
-                className="h-7 bg-[#fbf8ff] border border-[#edecff] rounded-lg px-2 text-[10px] font-bold text-[#181a2c] outline-none focus:border-primary"
-                aria-label="Tanggal Kunjungan"
-              />
+          <div className="px-3.5 py-2.5 rounded-2xl bg-[#fbf8ff] border border-[#edecff] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="material-symbols-outlined text-[16px] text-primary shrink-0">
+                calendar_today
+              </span>
+              <span className="text-xs font-bold text-[#181a2c] truncate">
+                Minggu ke-{selectedWeek.replace(/^w/i, "") || "1"} ({selectedWeek.toUpperCase()})
+              </span>
+              <span className="text-[10px] font-semibold text-[#635b6e] uppercase shrink-0">
+                · {targetMonthKey.toUpperCase()}
+              </span>
             </div>
-
-            <div className="grid grid-cols-4 gap-1.5">
-              {WEEK_KEYS.map((wk) => {
-                const isSelected = selectedWeek === wk;
-                const hasExisting = Boolean(item?.[`weeks_${targetMonthKey}`]?.[wk]);
-                const rangeStr = formatWeekRangeShort(monthWeekRanges[wk]);
-                return (
-                  <button
-                    key={wk}
-                    type="button"
-                    onClick={() => setSelectedWeek(wk)}
-                    title={rangeStr}
-                    className={`py-1.5 px-1.5 rounded-xl border text-center transition-all cursor-pointer ${
-                      isSelected
-                        ? "bg-primary text-white border-primary shadow-sm"
-                        : hasExisting
-                          ? "bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100"
-                          : "bg-[#fbf8ff] border-[#edecff] text-[#434655] hover:bg-[#f4f2ff]"
-                    }`}
-                  >
-                    <span className="block text-[10px] font-extrabold uppercase leading-none">
-                      {wk.toUpperCase()}
-                    </span>
-                    <span
-                      className={`block text-[8.5px] mt-0.5 truncate ${
-                        isSelected ? "text-white/85" : "text-[#8E94B7]"
-                      }`}
-                    >
-                      {rangeStr}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            <span className="text-[10px] font-semibold text-primary bg-white border border-[#dce2ff] px-2.5 py-1 rounded-lg whitespace-nowrap shrink-0">
+              {formatWeekRangeShort(activeRange)}
+              {activeDaysCount > 0 ? ` · ${activeDaysCount}hr` : ""}
+            </span>
           </div>
 
           <div className="grid grid-cols-2 gap-3">

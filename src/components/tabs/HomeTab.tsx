@@ -19,8 +19,6 @@ import {
   formatWeekRangeShort,
   getWeekRangeDayCount,
   getWeekRangesForMonth,
-  resolveMonthAndWeekFromDate,
-  WEEK_KEYS,
   type FiscalMonthKey,
   type WeekConfigFsDoc,
   type WeekKey,
@@ -116,10 +114,8 @@ export default function HomeTab({
   filterBelowMonth = "All",
   activeWeekConfig,
   selectedVisitDate = "",
-  onChangeVisitDate,
   activeInputMonthKey = "apr",
   activeInputWeekKey = "w1",
-  onSelectWeekKey,
 }: HomeTabProps) {
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
@@ -257,60 +253,23 @@ export default function HomeTab({
           </div>
           <div className="bg-white p-5 rounded-[24px] shadow-[0_12px_32px_rgba(21,75,226,0.15)] mb-6">
             <div className="space-y-4">
-              {onSelectWeekKey && (
-                <div className="p-3 rounded-2xl bg-[#fbf8ff] border border-[#edecff] space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#635b6e]">
-                      Minggu Input ({activeInputMonthKey.toUpperCase()})
-                    </span>
-                    {onChangeVisitDate && (
-                      <input
-                        type="date"
-                        value={selectedVisitDate}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          onChangeVisitDate(val);
-                          if (val && activeWeekConfig) {
-                            const res = resolveMonthAndWeekFromDate(val, activeWeekConfig);
-                            onSelectWeekKey(res.weekKey);
-                          }
-                        }}
-                        aria-label="Tanggal Kunjungan"
-                        className="h-7 bg-white border border-[#dce2ff] rounded-lg px-2 text-[10px] font-bold text-[#181a2c] outline-none focus:border-primary"
-                      />
-                    )}
-                  </div>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {WEEK_KEYS.map((wk) => {
-                      const isSel = activeInputWeekKey === wk;
-                      const rangeStr = formatWeekRangeShort(monthWeekRanges[wk]);
-                      return (
-                        <button
-                          key={wk}
-                          type="button"
-                          onClick={() => onSelectWeekKey(wk)}
-                          className={`py-1.5 px-1 rounded-xl border text-center transition-all cursor-pointer ${
-                            isSel
-                              ? "bg-primary text-white border-primary shadow-sm"
-                              : "bg-white border-[#edecff] text-[#434655] hover:bg-[#f4f2ff]"
-                          }`}
-                        >
-                          <span className="block text-[10px] font-extrabold uppercase leading-none">
-                            {wk.toUpperCase()}
-                          </span>
-                          <span
-                            className={`block text-[8.5px] mt-0.5 truncate ${
-                              isSel ? "text-white/85" : "text-[#8E94B7]"
-                            }`}
-                          >
-                            {rangeStr}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
+              <div className="px-3.5 py-2.5 rounded-2xl bg-[#fbf8ff] border border-[#edecff] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="material-symbols-outlined text-[16px] text-primary shrink-0">
+                    calendar_today
+                  </span>
+                  <span className="text-xs font-bold text-[#181a2c] truncate">
+                    Minggu ke-{activeInputWeekKey.replace(/^w/i, "") || "1"} ({activeInputWeekKey.toUpperCase()})
+                  </span>
+                  <span className="text-[10px] font-semibold text-[#635b6e] uppercase shrink-0">
+                    · {activeInputMonthKey.toUpperCase()}
+                  </span>
                 </div>
-              )}
+                <span className="text-[10px] font-semibold text-primary bg-white border border-[#dce2ff] px-2.5 py-1 rounded-lg whitespace-nowrap shrink-0">
+                  {formatWeekRangeShort(activeWeekRange)}
+                  {activeWeekDays > 0 ? ` · ${activeWeekDays}hr` : ""}
+                </span>
+              </div>
 
               <div className="grid grid-cols-5 gap-3">
                 <div className="col-span-3 relative">
