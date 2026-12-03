@@ -16,8 +16,10 @@ import {
   getDefaultMonthWeekRanges,
   getFiscalPeriodForMonth,
   getWeekRangeDayCount,
+  getWeekRangesForMonth,
   normalizeOpnameUpdatedBy,
   normalizeWeekConfigDoc,
+  rollupMonthCellFromWeeks,
   sanitizeWeeksMap,
   toStrictDivision,
   WEEK_KEYS,
@@ -231,6 +233,7 @@ export const TempTab: React.FC<TempTabProps> = ({
   const [opnameMetricView, setOpnameMetricView] = useState<
     "combined" | "in" | "idle" | "pog" | "updated_by" | "weeks"
   >("combined");
+  const [weekFocusMonth, setWeekFocusMonth] = useState<"all" | FiscalMonthKey>("all");
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(50);
   const {
@@ -955,6 +958,7 @@ export const TempTab: React.FC<TempTabProps> = ({
         _mHas: boolean[];
         _mUpd: string[];
         _mCheckerId: Array<string | null>;
+        _mWeeks: Array<Partial<Record<WeekKey, WeeklyOpnameCell>> | undefined>;
       }
     >();
 
@@ -970,18 +974,24 @@ export const TempTab: React.FC<TempTabProps> = ({
       const mHas = Array(12).fill(false);
       const mUpd = Array(12).fill("");
       const mChk = Array<string | null>(12).fill(checker ? checker.doc_id : null);
+      const mWeeks = Array<Partial<Record<WeekKey, WeeklyOpnameCell>> | undefined>(12).fill(
+        undefined,
+      );
 
       CROP_YEAR_ORDER.forEach((mIdx) => {
         const mKey = MONTH_KEYS[mIdx];
         const v = item[mKey];
         const u = item[`upd_${mKey}`];
+        const w = sanitizeWeeksMap(item[`weeks_${mKey}`]);
         const active =
           (v !== undefined && v !== null && String(v).trim() !== "" && Number(v) !== 0) ||
-          (u !== undefined && u !== null && String(u).trim() !== "");
+          (u !== undefined && u !== null && String(u).trim() !== "") ||
+          Boolean(w);
         if (active) {
           mVals[mIdx] = Number(v) || 0;
           mHas[mIdx] = true;
           mUpd[mIdx] = String(u || "sales").trim().toLowerCase();
+          mWeeks[mIdx] = w;
         }
       });
 
@@ -1005,6 +1015,7 @@ export const TempTab: React.FC<TempTabProps> = ({
           _mHas: mHas,
           _mUpd: mUpd,
           _mCheckerId: mChk,
+          _mWeeks: mWeeks,
         });
       } else {
         for (let m = 0; m < 12; m++) {
@@ -1012,12 +1023,14 @@ export const TempTab: React.FC<TempTabProps> = ({
             if (
               !existing._mHas[m] ||
               (mUpd[m] !== "admin" && existing._mUpd[m] === "admin") ||
-              (mVals[m] > 0 && existing._mVals[m] === 0)
+              (mVals[m] > 0 && existing._mVals[m] === 0) ||
+              (mWeeks[m] && !existing._mWeeks[m])
             ) {
               existing._mVals[m] = mVals[m];
               existing._mHas[m] = true;
               existing._mUpd[m] = mUpd[m];
               existing._mCheckerId[m] = mChk[m];
+              if (mWeeks[m]) existing._mWeeks[m] = mWeeks[m];
             }
           }
         }
@@ -1071,6 +1084,7 @@ export const TempTab: React.FC<TempTabProps> = ({
           idle: idleKg,
           pog: pogKg,
           updated_by: normalizeOpnameUpdatedBy(inv._mUpd[mIdx]),
+          ...(inv._mWeeks[mIdx] ? { weeks: inv._mWeeks[mIdx] } : {}),
         };
         prev = qty;
       });
@@ -3035,6 +3049,73 @@ export const TempTab: React.FC<TempTabProps> = ({
     [],
   );
 
+  const handleUpdateEditOpnameWeekCell = useCallback(
+    (
+      docId: string,
+      monthKey: FiscalMonthKey,
+      weekKey: WeekKey,
+      metric: "in" | "idle" | "pog",
+      val: string,
+    ) => {
+      setInlineEdits((prev) => {
+        const existingRow = prev.opname_logs?.[docId];
+        if (!existingRow) return prev;
+        const curMonth = existingRow.months?.[monthKey] || {
+          in: "",
+          idle: "",
+          pog: "",
+          updated_by: "sales" as OpnameUpdatedBy,
+        };
+        const curWeeks: Partial<Record<WeekKey, WeeklyOpnameCell>> = {
+          ...(curMonth.weeks || {}),
+        };
+        const ranges = getWeekRangesForMonth(monthKey, activeWeekConfig);
+        const defaultVisitDate = ranges[weekKey]?.start || "";
+        const existingWc = curWeeks[weekKey] || {
+          in: 0,
+          idle: 0,
+          pog: 0,
+          visit_date: defaultVisitDate,
+          updated_by: normalizeOpnameUpdatedBy(curMonth.updated_by),
+        };
+        const numVal = Math.max(0, Number(val) || 0);
+        const nextWc: WeeklyOpnameCell = {
+          ...existingWc,
+          [metric]: Number(numVal.toFixed(4)),
+          visit_date: existingWc.visit_date || defaultVisitDate,
+          updated_by: "sales",
+        };
+        const nextWeeks = sanitizeWeeksMap({
+          ...curWeeks,
+          [weekKey]: nextWc,
+        });
+        const rolled = rollupMonthCellFromWeeks(nextWeeks, "sales");
+        return {
+          ...prev,
+          opname_logs: {
+            ...prev.opname_logs,
+            [docId]: {
+              ...existingRow,
+              months: {
+                ...existingRow.months,
+                [monthKey]: {
+                  in: rolled ? String(rolled.in) : curMonth.in,
+                  idle: rolled ? String(rolled.idle) : curMonth.idle,
+                  pog: rolled ? String(rolled.pog) : curMonth.pog,
+                  updated_by: rolled
+                    ? rolled.updated_by
+                    : normalizeOpnameUpdatedBy(curMonth.updated_by),
+                  ...(nextWeeks ? { weeks: nextWeeks } : {}),
+                },
+              },
+            },
+          },
+        };
+      });
+    },
+    [activeWeekConfig],
+  );
+
   const handleCancelEditRow = useCallback((colKey: CollectionKey, docId: string) => {
     setInlineEdits((prev) => {
       const nextCol = { ...prev[colKey] };
@@ -3547,7 +3628,8 @@ export const TempTab: React.FC<TempTabProps> = ({
                   cell &&
                   (String(cell.in).trim() !== "" ||
                     String(cell.idle).trim() !== "" ||
-                    String(cell.pog).trim() !== "")
+                    String(cell.pog).trim() !== "" ||
+                    Boolean(cell.weeks))
                 ) {
                   const cleanWeeks = cell.weeks ? sanitizeWeeksMap(cell.weeks) : undefined;
                   parsedMonths[key] = {
@@ -4647,6 +4729,39 @@ export const TempTab: React.FC<TempTabProps> = ({
                   Admin / Sales
                 </button>
               </div>
+
+              {opnameMetricView === "weeks" && (
+                <div className="flex flex-wrap items-center gap-1.5 bg-sky-50/80 border border-sky-200 rounded-xl px-2.5 py-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-sky-900 mr-1">
+                    Fokus Minggu:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setWeekFocusMonth("all")}
+                    className={`px-2 py-1 rounded-lg font-mono text-[10.5px] font-bold cursor-pointer transition-colors ${
+                      weekFocusMonth === "all"
+                        ? "bg-sky-700 text-white shadow-2xs"
+                        : "bg-white border border-sky-200 text-sky-900 hover:bg-sky-100"
+                    }`}
+                  >
+                    Semua Bulan (Apr–Mar)
+                  </button>
+                  {FISCAL_MONTH_COLS.map((m) => (
+                    <button
+                      key={`wk-focus-${m.key}`}
+                      type="button"
+                      onClick={() => setWeekFocusMonth(m.key)}
+                      className={`px-2 py-1 rounded-lg font-mono text-[10.5px] font-bold uppercase cursor-pointer transition-colors ${
+                        weekFocusMonth === m.key
+                          ? "bg-sky-700 text-white shadow-2xs"
+                          : "bg-white border border-sky-200 text-sky-900 hover:bg-sky-100"
+                      }`}
+                    >
+                      {m.key}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -4682,8 +4797,47 @@ export const TempTab: React.FC<TempTabProps> = ({
                       {renderHeaderCell("opname_logs", "checker_name", "checker_name")}
                       {renderHeaderCell("opname_logs", "checker_id", "checker_id (FK)")}
                       {renderHeaderCell("opname_logs", "crop_year", "crop_year")}
-                      {FISCAL_MONTH_COLS.map((m) =>
-                        renderHeaderCell("opname_logs", m.key, m.label, "center"),
+                      {opnameMetricView === "weeks" && weekFocusMonth !== "all" ? (
+                        (() => {
+                          const focusedRanges = getWeekRangesForMonth(
+                            weekFocusMonth,
+                            activeWeekConfig,
+                          );
+                          const focusedMeta = FISCAL_MONTH_COLS.find(
+                            (m) => m.key === weekFocusMonth,
+                          );
+                          return (
+                            <>
+                              {WEEK_KEYS.map((wk) => {
+                                const r = focusedRanges[wk];
+                                const days = getWeekRangeDayCount(r);
+                                return (
+                                  <th
+                                    key={`${weekFocusMonth}-${wk}`}
+                                    className="py-2 px-2.5 text-center align-top border-l border-sky-200 bg-sky-50/70 whitespace-nowrap"
+                                  >
+                                    <span className="block font-bold text-[11px] text-sky-900 uppercase">
+                                      {wk.toUpperCase()} · {weekFocusMonth.toUpperCase()}
+                                    </span>
+                                    <span className="block text-[9.5px] font-semibold text-sky-700 mt-0.5">
+                                      {formatWeekRangeShort(r)} ({days}hr)
+                                    </span>
+                                  </th>
+                                );
+                              })}
+                              {renderHeaderCell(
+                                "opname_logs",
+                                weekFocusMonth,
+                                `Total ${focusedMeta?.label || weekFocusMonth}`,
+                                "center",
+                              )}
+                            </>
+                          );
+                        })()
+                      ) : (
+                        FISCAL_MONTH_COLS.map((m) =>
+                          renderHeaderCell("opname_logs", m.key, m.label, "center"),
+                        )
                       )}
                       <th className="py-2 px-3 text-right align-top font-bold text-[11px] text-[#434655] whitespace-nowrap">
                         actions
@@ -4948,7 +5102,72 @@ export const TempTab: React.FC<TempTabProps> = ({
                             ))}
                           </select>
                         </td>
-                        {FISCAL_MONTH_COLS.map(({ key }) => {
+                        {opnameMetricView === "weeks" && weekFocusMonth !== "all" ? (
+                          (() => {
+                            const key = weekFocusMonth;
+                            const cell = d.months?.[key] || {
+                              in: "",
+                              idle: "",
+                              pog: "",
+                              updated_by: "sales" as OpnameUpdatedBy,
+                            };
+                            const updRole = normalizeOpnameUpdatedBy(cell.updated_by);
+                            return (
+                              <>
+                                {WEEK_KEYS.map((wk) => (
+                                  <td
+                                    key={`draft-wk-${wk}`}
+                                    className="py-1.5 px-2 text-center text-[10px] text-[#8E94B7] border-l border-emerald-200/70 whitespace-nowrap"
+                                  >
+                                    ({wk.toUpperCase()} auto)
+                                  </td>
+                                ))}
+                                <td className="py-1.5 px-1.5 border-l border-emerald-200/70 whitespace-nowrap">
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="text"
+                                      placeholder="in"
+                                      value={cell.in}
+                                      onChange={(e) =>
+                                        handleUpdateOpnameMonthCell(d._draftId, key, "in", e.target.value)
+                                      }
+                                      className="h-7 w-12 bg-white border border-blue-200 rounded px-1 text-[10px] text-center font-semibold text-blue-700 outline-none"
+                                    />
+                                    <input
+                                      type="text"
+                                      placeholder="idl"
+                                      value={cell.idle}
+                                      onChange={(e) =>
+                                        handleUpdateOpnameMonthCell(d._draftId, key, "idle", e.target.value)
+                                      }
+                                      className="h-7 w-12 bg-white border border-amber-200 rounded px-1 text-[10px] text-center font-semibold text-amber-700 outline-none"
+                                    />
+                                    <input
+                                      type="text"
+                                      placeholder="pog"
+                                      value={cell.pog}
+                                      onChange={(e) =>
+                                        handleUpdateOpnameMonthCell(d._draftId, key, "pog", e.target.value)
+                                      }
+                                      className="h-7 w-12 bg-white border border-emerald-300 rounded px-1 text-[10px] text-center font-semibold text-emerald-700 outline-none"
+                                    />
+                                    <select
+                                      value={updRole}
+                                      onChange={(e) =>
+                                        handleUpdateOpnameMonthCell(d._draftId, key, "updated_by", e.target.value)
+                                      }
+                                      className="h-7 w-14 border rounded px-1 text-[10px] font-bold uppercase outline-none"
+                                    >
+                                      <option value="sales">sales</option>
+                                      <option value="admin">admin</option>
+                                    </select>
+                                  </div>
+                                </td>
+                              </>
+                            );
+                          })()
+                        ) : (
+                        FISCAL_MONTH_COLS.map(({ key }) => {
                           const cell = d.months?.[key] || {
                             in: "",
                             idle: "",
@@ -5013,7 +5232,8 @@ export const TempTab: React.FC<TempTabProps> = ({
                               </div>
                             </td>
                           );
-                        })}
+                        })
+                        )}
                         <td className="py-2 px-3 text-right whitespace-nowrap font-sans">
                           <div className="inline-flex items-center gap-1">
                             <button
@@ -5326,7 +5546,111 @@ export const TempTab: React.FC<TempTabProps> = ({
                                 ))}
                               </select>
                             </td>
-                            {FISCAL_MONTH_COLS.map(({ key }) => {
+                            {opnameMetricView === "weeks" && weekFocusMonth !== "all" ? (
+                              (() => {
+                                const key = weekFocusMonth;
+                                const cell = editRow.months?.[key] || {
+                                  in: "",
+                                  idle: "",
+                                  pog: "",
+                                  updated_by: "sales" as OpnameUpdatedBy,
+                                };
+                                const updRole = normalizeOpnameUpdatedBy(cell.updated_by);
+                                return (
+                                  <>
+                                    {WEEK_KEYS.map((wk) => {
+                                      const wc = cell.weeks?.[wk];
+                                      return (
+                                        <td
+                                          key={`edit-${key}-${wk}`}
+                                          className="py-1.5 px-1.5 border-l border-sky-200 bg-sky-50/35 whitespace-nowrap"
+                                        >
+                                          <div className="flex items-center gap-1">
+                                            <input
+                                              type="number"
+                                              min="0"
+                                              step="0.01"
+                                              placeholder="in"
+                                              title={`${wk.toUpperCase()} IN`}
+                                              value={wc ? wc.in : ""}
+                                              onChange={(e) =>
+                                                handleUpdateEditOpnameWeekCell(
+                                                  rowId,
+                                                  key,
+                                                  wk,
+                                                  "in",
+                                                  e.target.value,
+                                                )
+                                              }
+                                              className="h-7 w-11 bg-white border border-blue-200 focus:border-blue-500 rounded px-1 text-[10px] text-center font-semibold text-blue-700 outline-none"
+                                            />
+                                            <input
+                                              type="number"
+                                              min="0"
+                                              step="0.01"
+                                              placeholder="idl"
+                                              title={`${wk.toUpperCase()} IDLE`}
+                                              value={wc ? wc.idle : ""}
+                                              onChange={(e) =>
+                                                handleUpdateEditOpnameWeekCell(
+                                                  rowId,
+                                                  key,
+                                                  wk,
+                                                  "idle",
+                                                  e.target.value,
+                                                )
+                                              }
+                                              className="h-7 w-11 bg-white border border-amber-200 focus:border-amber-500 rounded px-1 text-[10px] text-center font-semibold text-amber-700 outline-none"
+                                            />
+                                            <input
+                                              type="number"
+                                              min="0"
+                                              step="0.01"
+                                              placeholder="pog"
+                                              title={`${wk.toUpperCase()} POG`}
+                                              value={wc ? wc.pog : ""}
+                                              onChange={(e) =>
+                                                handleUpdateEditOpnameWeekCell(
+                                                  rowId,
+                                                  key,
+                                                  wk,
+                                                  "pog",
+                                                  e.target.value,
+                                                )
+                                              }
+                                              className="h-7 w-11 bg-white border border-emerald-300 focus:border-emerald-600 rounded px-1 text-[10px] text-center font-semibold text-emerald-700 outline-none"
+                                            />
+                                          </div>
+                                        </td>
+                                      );
+                                    })}
+                                    <td className="py-1.5 px-1.5 border-l border-indigo-200/70 whitespace-nowrap">
+                                      <div className="flex items-center gap-1">
+                                        <span className="px-1.5 py-0.5 rounded bg-white border border-[#e0e0fa] text-[10px] font-semibold">
+                                          in:{cell.in || 0} | idl:{cell.idle || 0} | pog:{cell.pog || 0}
+                                        </span>
+                                        <select
+                                          value={updRole}
+                                          onChange={(e) =>
+                                            handleUpdateEditOpnameMonthCell(
+                                              rowId,
+                                              key,
+                                              "updated_by",
+                                              e.target.value,
+                                            )
+                                          }
+                                          className="h-7 w-14 border rounded px-1 text-[10px] font-bold uppercase outline-none"
+                                        >
+                                          <option value="sales">sales</option>
+                                          <option value="admin">admin</option>
+                                        </select>
+                                      </div>
+                                    </td>
+                                  </>
+                                );
+                              })()
+                            ) : (
+                            FISCAL_MONTH_COLS.map(({ key }) => {
                               const cell = editRow.months?.[key] || {
                                 in: "",
                                 idle: "",
@@ -5335,79 +5659,147 @@ export const TempTab: React.FC<TempTabProps> = ({
                               };
                               const updRole = normalizeOpnameUpdatedBy(cell.updated_by);
                               return (
-                                <td key={key} className="py-1.5 px-1.5 border-l border-indigo-200/70 whitespace-nowrap">
-                                  <div className="flex items-center gap-1">
-                                    <input
-                                      type="number"
-                                      min="0"
-                                      step="0.01"
-                                      placeholder="in"
-                                      value={cell.in}
-                                      onPaste={(e) =>
-                                        handlePasteEditCells("opname_logs", paginatedLogs, rowIdx, `${key}.in`, e)
-                                      }
-                                      onChange={(e) =>
-                                        handleUpdateEditOpnameMonthCell(rowId, key, "in", e.target.value)
-                                      }
-                                      className="h-7 w-12 bg-white border border-blue-200 focus:border-blue-500 rounded px-1 text-[10px] text-center font-semibold text-blue-700 outline-none"
-                                    />
-                                    <input
-                                      type="number"
-                                      min="0"
-                                      step="0.01"
-                                      placeholder="idl"
-                                      value={cell.idle}
-                                      onPaste={(e) =>
-                                        handlePasteEditCells("opname_logs", paginatedLogs, rowIdx, `${key}.idle`, e)
-                                      }
-                                      onChange={(e) =>
-                                        handleUpdateEditOpnameMonthCell(rowId, key, "idle", e.target.value)
-                                      }
-                                      className="h-7 w-12 bg-white border border-amber-200 focus:border-amber-500 rounded px-1 text-[10px] text-center font-semibold text-amber-700 outline-none"
-                                    />
-                                    <input
-                                      type="number"
-                                      min="0"
-                                      step="0.01"
-                                      placeholder="pog"
-                                      value={cell.pog}
-                                      onPaste={(e) =>
-                                        handlePasteEditCells("opname_logs", paginatedLogs, rowIdx, `${key}.pog`, e)
-                                      }
-                                      onChange={(e) =>
-                                        handleUpdateEditOpnameMonthCell(rowId, key, "pog", e.target.value)
-                                      }
-                                      className="h-7 w-12 bg-white border border-emerald-300 focus:border-emerald-600 rounded px-1 text-[10px] text-center font-semibold text-emerald-700 outline-none"
-                                    />
-                                    <select
-                                      value={updRole}
-                                      title={`${key.toUpperCase()} Updated By (admin / sales)`}
-                                      onPaste={(e) =>
-                                        handlePasteEditCells(
-                                          "opname_logs",
-                                          paginatedLogs,
-                                          rowIdx,
-                                          `${key}.updated_by`,
-                                          e,
-                                          true,
-                                        )
-                                      }
-                                      onChange={(e) =>
-                                        handleUpdateEditOpnameMonthCell(rowId, key, "updated_by", e.target.value)
-                                      }
-                                      className={`h-7 w-14 border rounded px-1 text-[10px] font-bold uppercase outline-none cursor-pointer ${
-                                        updRole === "admin"
-                                          ? "bg-violet-50 border-violet-300 text-violet-700"
-                                          : "bg-teal-50 border-teal-300 text-teal-700"
-                                      }`}
-                                    >
-                                      <option value="sales">sales</option>
-                                      <option value="admin">admin</option>
-                                    </select>
+                                <td key={key} className="py-1.5 px-1.5 border-l border-indigo-200/70 whitespace-nowrap align-top">
+                                  <div className="flex flex-col gap-1">
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="0.01"
+                                        placeholder="in"
+                                        value={cell.in}
+                                        onPaste={(e) =>
+                                          handlePasteEditCells("opname_logs", paginatedLogs, rowIdx, `${key}.in`, e)
+                                        }
+                                        onChange={(e) =>
+                                          handleUpdateEditOpnameMonthCell(rowId, key, "in", e.target.value)
+                                        }
+                                        className="h-7 w-12 bg-white border border-blue-200 focus:border-blue-500 rounded px-1 text-[10px] text-center font-semibold text-blue-700 outline-none"
+                                      />
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="0.01"
+                                        placeholder="idl"
+                                        value={cell.idle}
+                                        onPaste={(e) =>
+                                          handlePasteEditCells("opname_logs", paginatedLogs, rowIdx, `${key}.idle`, e)
+                                        }
+                                        onChange={(e) =>
+                                          handleUpdateEditOpnameMonthCell(rowId, key, "idle", e.target.value)
+                                        }
+                                        className="h-7 w-12 bg-white border border-amber-200 focus:border-amber-500 rounded px-1 text-[10px] text-center font-semibold text-amber-700 outline-none"
+                                      />
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="0.01"
+                                        placeholder="pog"
+                                        value={cell.pog}
+                                        onPaste={(e) =>
+                                          handlePasteEditCells("opname_logs", paginatedLogs, rowIdx, `${key}.pog`, e)
+                                        }
+                                        onChange={(e) =>
+                                          handleUpdateEditOpnameMonthCell(rowId, key, "pog", e.target.value)
+                                        }
+                                        className="h-7 w-12 bg-white border border-emerald-300 focus:border-emerald-600 rounded px-1 text-[10px] text-center font-semibold text-emerald-700 outline-none"
+                                      />
+                                      <select
+                                        value={updRole}
+                                        title={`${key.toUpperCase()} Updated By (admin / sales)`}
+                                        onPaste={(e) =>
+                                          handlePasteEditCells(
+                                            "opname_logs",
+                                            paginatedLogs,
+                                            rowIdx,
+                                            `${key}.updated_by`,
+                                            e,
+                                            true,
+                                          )
+                                        }
+                                        onChange={(e) =>
+                                          handleUpdateEditOpnameMonthCell(rowId, key, "updated_by", e.target.value)
+                                        }
+                                        className={`h-7 w-14 border rounded px-1 text-[10px] font-bold uppercase outline-none cursor-pointer ${
+                                          updRole === "admin"
+                                            ? "bg-violet-50 border-violet-300 text-violet-700"
+                                            : "bg-teal-50 border-teal-300 text-teal-700"
+                                        }`}
+                                      >
+                                        <option value="sales">sales</option>
+                                        <option value="admin">admin</option>
+                                      </select>
+                                    </div>
+                                    {opnameMetricView === "weeks" && (
+                                      <div className="flex flex-col gap-0.5 pt-1 border-t border-sky-200/70">
+                                        {WEEK_KEYS.map((wk) => {
+                                          const wc = cell.weeks?.[wk];
+                                          return (
+                                            <div key={wk} className="flex items-center gap-1">
+                                              <span className="w-5 text-[9px] font-bold text-sky-800 uppercase">
+                                                {wk}
+                                              </span>
+                                              <input
+                                                type="number"
+                                                min="0"
+                                                step="0.01"
+                                                placeholder="in"
+                                                value={wc ? wc.in : ""}
+                                                onChange={(e) =>
+                                                  handleUpdateEditOpnameWeekCell(
+                                                    rowId,
+                                                    key,
+                                                    wk,
+                                                    "in",
+                                                    e.target.value,
+                                                  )
+                                                }
+                                                className="h-6 w-10 bg-sky-50/70 border border-sky-200 rounded px-1 text-[9.5px] text-center font-semibold text-blue-700 outline-none"
+                                              />
+                                              <input
+                                                type="number"
+                                                min="0"
+                                                step="0.01"
+                                                placeholder="idl"
+                                                value={wc ? wc.idle : ""}
+                                                onChange={(e) =>
+                                                  handleUpdateEditOpnameWeekCell(
+                                                    rowId,
+                                                    key,
+                                                    wk,
+                                                    "idle",
+                                                    e.target.value,
+                                                  )
+                                                }
+                                                className="h-6 w-10 bg-sky-50/70 border border-sky-200 rounded px-1 text-[9.5px] text-center font-semibold text-amber-700 outline-none"
+                                              />
+                                              <input
+                                                type="number"
+                                                min="0"
+                                                step="0.01"
+                                                placeholder="pog"
+                                                value={wc ? wc.pog : ""}
+                                                onChange={(e) =>
+                                                  handleUpdateEditOpnameWeekCell(
+                                                    rowId,
+                                                    key,
+                                                    wk,
+                                                    "pog",
+                                                    e.target.value,
+                                                  )
+                                                }
+                                                className="h-6 w-10 bg-sky-50/70 border border-sky-200 rounded px-1 text-[9.5px] text-center font-semibold text-emerald-700 outline-none"
+                                              />
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
                                   </div>
                                 </td>
                               );
-                            })}
+                            })
+                            )}
                             <td className="py-2 px-3 text-right whitespace-nowrap font-sans">
                               <div className="inline-flex items-center gap-1">
                                 <button
@@ -5462,8 +5854,125 @@ export const TempTab: React.FC<TempTabProps> = ({
                           <td className="py-2.5 px-3 font-semibold text-[#434655] whitespace-nowrap">
                             {l.crop_year}
                           </td>
-                          {FISCAL_MONTH_COLS.map(({ key }) => {
+                          {opnameMetricView === "weeks" && weekFocusMonth !== "all" ? (
+                            (() => {
+                              const cell = l[weekFocusMonth];
+                              const updRole = cell ? normalizeOpnameUpdatedBy(cell.updated_by) : "sales";
+                              return (
+                                <>
+                                  {WEEK_KEYS.map((wk) => {
+                                    const wc = cell?.weeks?.[wk];
+                                    return (
+                                      <td
+                                        key={`${weekFocusMonth}-${wk}`}
+                                        className="py-2 px-2 border-l border-sky-100 whitespace-nowrap align-middle"
+                                      >
+                                        {wc ? (
+                                          <div
+                                            className="flex flex-col gap-0.5 text-[10px] bg-sky-50/80 px-2 py-1 rounded border border-sky-200"
+                                            title={
+                                              wc.visit_date
+                                                ? `Input ${wc.visit_date} (${wc.updated_by})`
+                                                : `Input ${wk.toUpperCase()} (${wc.updated_by})`
+                                            }
+                                          >
+                                            <div className="flex items-center justify-between gap-1.5">
+                                              <span className="text-blue-700 font-semibold">+{wc.in}</span>
+                                              <span className="text-amber-700 font-bold">s:{wc.idle}</span>
+                                              <span className="text-emerald-700 font-bold">p:{wc.pog}</span>
+                                            </div>
+                                            {wc.visit_date && (
+                                              <span className="text-[9px] text-[#747687]">
+                                                tgl: {wc.visit_date.slice(5)} · {wc.updated_by}
+                                              </span>
+                                            )}
+                                          </div>
+                                        ) : (
+                                          <div className="text-center text-[10px] text-[#b5b7cb] bg-[#fbfaff] px-2 py-1 rounded border border-dashed border-[#e5e4f5]">
+                                            {wk.toUpperCase()}: -
+                                          </div>
+                                        )}
+                                      </td>
+                                    );
+                                  })}
+                                  <td className="py-2 px-2.5 border-l border-[#f4f2ff] whitespace-nowrap">
+                                    {cell ? (
+                                      <div className="flex items-center justify-between gap-1.5 text-[10px] bg-[#f9f8ff] px-2 py-1 rounded border border-[#e8e6fc]">
+                                        <span className="text-blue-700 font-semibold">in:{cell.in}</span>
+                                        <span className="text-[#c0c2d4]">|</span>
+                                        <span className="text-amber-700 font-bold">idl:{cell.idle}</span>
+                                        <span className="text-[#c0c2d4]">|</span>
+                                        <span className="text-emerald-700 font-bold">pog:{cell.pog}</span>
+                                        <span className="text-[#c0c2d4]">|</span>
+                                        <span className="uppercase font-bold text-[#434655]">{updRole}</span>
+                                      </div>
+                                    ) : (
+                                      <span className="text-[#c0c2d4] block text-center">-</span>
+                                    )}
+                                  </td>
+                                </>
+                              );
+                            })()
+                          ) : (
+                          FISCAL_MONTH_COLS.map(({ key }) => {
                             const cell = l[key];
+                            if (opnameMetricView === "weeks") {
+                              return (
+                                <td
+                                  key={key}
+                                  className="py-2 px-2 border-l border-[#f4f2ff] whitespace-nowrap align-top"
+                                >
+                                  <div className="flex flex-col gap-1">
+                                    {WEEK_KEYS.map((wk) => {
+                                      const wc = cell?.weeks?.[wk];
+                                      if (wc) {
+                                        return (
+                                          <div
+                                            key={wk}
+                                            className="flex items-center gap-1.5 text-[10px] bg-sky-50/80 px-1.5 py-0.5 rounded border border-sky-200/80"
+                                            title={
+                                              wc.visit_date
+                                                ? `Input ${wc.visit_date} (${wc.updated_by})`
+                                                : `Input ${wk.toUpperCase()} (${wc.updated_by})`
+                                            }
+                                          >
+                                            <span className="font-bold text-sky-800 uppercase w-5">
+                                              {wk}
+                                            </span>
+                                            <span className="text-blue-700">+{wc.in}</span>
+                                            <span className="text-amber-700 font-bold">
+                                              s:{wc.idle}
+                                            </span>
+                                            <span className="text-emerald-700 font-bold">
+                                              p:{wc.pog}
+                                            </span>
+                                            {wc.visit_date && (
+                                              <span className="text-[#747687]">
+                                                ({wc.visit_date.slice(5)})
+                                              </span>
+                                            )}
+                                          </div>
+                                        );
+                                      }
+                                      return (
+                                        <div
+                                          key={wk}
+                                          className="flex items-center gap-1.5 text-[9.5px] text-[#9fa2bc] bg-[#fbfaff] px-1.5 py-0.5 rounded border border-dashed border-[#eae8fa]"
+                                        >
+                                          <span className="font-bold uppercase w-5">{wk}</span>
+                                          <span>—</span>
+                                        </div>
+                                      );
+                                    })}
+                                    {cell && (
+                                      <div className="text-[9.5px] text-[#5c6078] bg-[#f4f2ff]/70 px-1.5 py-0.5 rounded border border-[#e0e0fa] font-semibold">
+                                        Bulanan: in:{cell.in} · idl:{cell.idle} · pog:{cell.pog}
+                                      </div>
+                                    )}
+                                  </div>
+                                </td>
+                              );
+                            }
                             if (!cell) {
                               return (
                                 <td
@@ -5523,57 +6032,6 @@ export const TempTab: React.FC<TempTabProps> = ({
                                 </td>
                               );
                             }
-                            if (opnameMetricView === "weeks") {
-                              const populatedWeeks = WEEK_KEYS.filter((wk) =>
-                                Boolean(cell.weeks?.[wk]),
-                              );
-                              return (
-                                <td
-                                  key={key}
-                                  className="py-2 px-2 border-l border-[#f4f2ff] whitespace-nowrap align-top"
-                                >
-                                  {populatedWeeks.length === 0 ? (
-                                    <div className="text-[10px] text-[#747687] bg-[#f9f8ff] px-2 py-1 rounded border border-[#e8e6fc]">
-                                      <span className="font-semibold text-[#434655]">Bulanan:</span>{" "}
-                                      in:{cell.in} · idl:{cell.idle} · pog:{cell.pog}
-                                    </div>
-                                  ) : (
-                                    <div className="flex flex-col gap-1">
-                                      {populatedWeeks.map((wk) => {
-                                        const wc = cell.weeks![wk]!;
-                                        return (
-                                          <div
-                                            key={wk}
-                                            className="flex items-center gap-1.5 text-[10px] bg-sky-50/70 px-1.5 py-0.5 rounded border border-sky-200/80"
-                                            title={
-                                              wc.visit_date
-                                                ? `Input ${wc.visit_date} (${wc.updated_by})`
-                                                : `Input ${wk.toUpperCase()} (${wc.updated_by})`
-                                            }
-                                          >
-                                            <span className="font-bold text-sky-800 uppercase">
-                                              {wk}
-                                            </span>
-                                            <span className="text-blue-700">+{wc.in}</span>
-                                            <span className="text-amber-700 font-bold">
-                                              s:{wc.idle}
-                                            </span>
-                                            <span className="text-emerald-700 font-bold">
-                                              p:{wc.pog}
-                                            </span>
-                                            {wc.visit_date && (
-                                              <span className="text-[#747687]">
-                                                ({wc.visit_date.slice(5)})
-                                              </span>
-                                            )}
-                                          </div>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </td>
-                              );
-                            }
                             const populatedWeeksCount = cell.weeks
                               ? WEEK_KEYS.filter((wk) => Boolean(cell.weeks?.[wk]))
                               : [];
@@ -5623,7 +6081,8 @@ export const TempTab: React.FC<TempTabProps> = ({
                                 </div>
                               </td>
                             );
-                          })}
+                          })
+                          )}
                           <td className="py-2.5 px-3 text-right whitespace-nowrap font-sans">
                             <div className="inline-flex items-center gap-1.5">
                               <button
