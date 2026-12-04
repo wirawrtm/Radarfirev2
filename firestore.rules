@@ -66,7 +66,7 @@ service cloud.firestore {
         w.keys().hasAll(['in', 'idle', 'pog', 'visit_date', 'updated_by']) &&
         w.keys().hasOnly(['in', 'idle', 'pog', 'visit_date', 'updated_by']) &&
         (w['in'] is int || w['in'] is float) && w['in'] >= 0 &&
-        (w['idle'] is int || w['idle'] is float) && w['idle'] >= 0 &&
+        (w['idle'] is int || w['idle'] is float) && w['idle'] >= -100000000 && w['idle'] <= 100000000 &&
         (w['pog'] is int || w['pog'] is float) && w['pog'] >= 0 &&
         isStr(w['visit_date'], 0, 20) &&
         w['updated_by'] is string &&
@@ -90,7 +90,7 @@ service cloud.firestore {
         cell.keys().hasAll(['in', 'idle', 'pog', 'updated_by']) &&
         cell.keys().hasOnly(['in', 'idle', 'pog', 'updated_by', 'weeks']) &&
         (cell['in'] is int || cell['in'] is float) && cell['in'] >= 0 &&
-        (cell['idle'] is int || cell['idle'] is float) && cell['idle'] >= 0 &&
+        (cell['idle'] is int || cell['idle'] is float) && cell['idle'] >= -100000000 && cell['idle'] <= 100000000 &&
         (cell['pog'] is int || cell['pog'] is float) && cell['pog'] >= 0 &&
         cell['updated_by'] is string &&
         cell['updated_by'] in ['admin', 'sales'] &&

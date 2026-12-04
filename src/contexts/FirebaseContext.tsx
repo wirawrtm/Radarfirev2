@@ -23,9 +23,11 @@ import {
 import {
   buildDefaultWeekConfig,
   buildNormalizedCollections,
+  computeCellEndingStock,
   FISCAL_MONTH_COLS,
   normalizeOpnameUpdatedBy,
   normalizeWeekConfigDoc,
+  recalculateWeeksIdle,
   rollupMonthCellFromWeeks,
   sanitizeWeeksMap,
   toIsoDateStr,
@@ -300,7 +302,19 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             cleanForMatch(e.username) === cleanForMatch(params.checkerName),
         );
         const cleanKiosk = cleanForMatch(params.kioskName);
+        const rawKioskLower = String(params.kioskName || "").trim().toLowerCase();
+        const explicitPartnerId = (params.items || [])
+          .map((it) => (it?.partner_id ? String(it.partner_id) : ""))
+          .find(Boolean);
         const partner =
+          (explicitPartnerId
+            ? base.partners.find((p) => p.doc_id === explicitPartnerId)
+            : undefined) ||
+          base.partners.find(
+            (p) =>
+              String(p.partner_name || "").trim().toLowerCase() === rawKioskLower &&
+              (!checker || p.pic_employee_id === checker.doc_id),
+          ) ||
           (checker
             ? base.partners.find(
                 (p) =>
@@ -308,6 +322,11 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   p.pic_employee_id === checker.doc_id,
               )
             : undefined) ||
+          base.partners.find(
+            (p) =>
+              cleanForMatch(p.partner_name) === cleanKiosk &&
+              cleanForMatch(p.pic_name) === cleanForMatch(params.checkerName),
+          ) ||
           base.partners.find((p) => cleanForMatch(p.partner_name) === cleanKiosk);
 
         const hybridByClean = new Map(
@@ -317,6 +336,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const logIndexById = new Map(
           nextLogs.map((l, idx) => [toValidDocId(l.doc_id), idx]),
         );
+        const logIndexByTuple = new Map<string, number>();
+        nextLogs.forEach((l, idx) => {
+          const tKey = `${l.partner_id ? toValidDocId(l.partner_id) : "NO_PRT"}__${toValidDocId(l.lot_no)}__${l.crop_year || "FY2026"}`;
+          if (!logIndexByTuple.has(tKey)) {
+            logIndexByTuple.set(tKey, idx);
+          }
+        });
 
         for (const item of params.items || []) {
           const lotNo = toValidDocId(String(item.lot || "").toUpperCase(), "");
@@ -339,7 +365,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               doc_id: hybId,
               hybrid_name: hybName,
               crop_type: toStrictDivision(item.crops),
-            };
+              _localOnly: true,
+            } as any;
             hybridByClean.set(hybClean, hyb);
             nextHybrids.push(hyb);
           }
@@ -352,18 +379,26 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               shipping_date: toIsoDateStr(item.drDate) || "",
               exp_date: toIsoDateStr(item.expired || extractExpFromLot(item.lot)) || "",
               initial_dr_kg: 0,
-            });
+              _localOnly: true,
+            } as any);
           }
 
           const prtPart = partner ? partner.doc_id : toValidDocId(params.kioskName, "NO_PRT");
           const chkPart = checker ? checker.doc_id : toValidDocId(params.checkerName, "NO_CHK");
+          const explicitItemDocId = item?.doc_id ? toValidDocId(String(item.doc_id), "") : "";
           const preferredLogId = toValidDocId(`${prtPart}_${lotNo}_${chkPart}_FY2026`);
           const legacyLogId = toValidDocId(`${prtPart}_${lotNo}_FY2026`);
-          const existingIdx = logIndexById.has(preferredLogId)
-            ? logIndexById.get(preferredLogId)!
-            : logIndexById.has(legacyLogId)
-              ? logIndexById.get(legacyLogId)!
-              : -1;
+          const tupleKey = `${partner ? toValidDocId(partner.doc_id) : "NO_PRT"}__${lotNo}__FY2026`;
+          const existingIdx =
+            explicitItemDocId && logIndexById.has(explicitItemDocId)
+              ? logIndexById.get(explicitItemDocId)!
+              : logIndexById.has(preferredLogId)
+                ? logIndexById.get(preferredLogId)!
+                : logIndexById.has(legacyLogId)
+                  ? logIndexById.get(legacyLogId)!
+                  : logIndexByTuple.has(tupleKey)
+                    ? logIndexByTuple.get(tupleKey)!
+                    : -1;
           const existingLog = existingIdx >= 0 ? nextLogs[existingIdx] : undefined;
           const logId = existingLog ? existingLog.doc_id : preferredLogId;
 
@@ -371,7 +406,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           let prevVal: number | null = null;
           FISCAL_MONTH_COLS.forEach(({ key }) => {
             const isEditedMonth = Boolean(item[`edited_${key}`]);
-            const val = Number(item[key]);
+            const rawVal = Number(item[key]);
+            const val = Number.isFinite(rawVal) ? rawVal : 0;
             const itemWeeks = sanitizeWeeksMap(item[`weeks_${key}`]);
             const prevCell = existingLog?.[key];
             const existingWeeks = sanitizeWeeksMap(prevCell?.weeks);
@@ -391,47 +427,80 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   ? item[`upd_${key}`]
                   : prevCell?.updated_by;
 
-              if (mergedWeeks && (itemWeeks || (!hasVal && existingWeeks))) {
+              const prevStockNum = prevVal ?? 0;
+
+              if (mergedWeeks && (itemWeeks || (!isEditedMonth && existingWeeks))) {
+                const syncedWeeks =
+                  !itemWeeks && existingWeeks
+                    ? recalculateWeeksIdle(mergedWeeks, prevStockNum) || mergedWeeks
+                    : mergedWeeks;
                 const rolled = rollupMonthCellFromWeeks(
-                  mergedWeeks,
+                  syncedWeeks,
                   normalizeOpnameUpdatedBy(updSource),
+                  prevStockNum,
                 );
                 if (rolled) {
                   monthPayload[key] = rolled;
-                  prevVal = rolled.idle;
+                  prevVal = computeCellEndingStock(rolled, prevStockNum);
                   return;
                 }
               }
 
-              const qty = hasVal ? Math.max(0, val) : Math.max(0, prevCell?.idle || 0);
+              if (!isEditedMonth && !itemWeeks && prevCell) {
+                const preservedIn = Math.max(0, Number(prevCell.in) || 0);
+                const preservedPog = Math.max(0, Number(prevCell.pog) || 0);
+                const preservedIdle =
+                  preservedIn === 0 && preservedPog === 0 && prevVal === null
+                    ? Number((Number(prevCell.idle) || 0).toFixed(4))
+                    : Number((prevStockNum - preservedPog).toFixed(4));
+                const preservedCell: MonthlyOpnameCell = {
+                  in: preservedIn,
+                  idle: preservedIdle,
+                  pog: preservedPog,
+                  updated_by: normalizeOpnameUpdatedBy(prevCell.updated_by || updSource),
+                  ...(mergedWeeks ? { weeks: mergedWeeks } : {}),
+                };
+                monthPayload[key] = preservedCell;
+                prevVal = computeCellEndingStock(preservedCell, prevStockNum);
+                return;
+              }
+
+              const prevCellEnding = prevCell ? computeCellEndingStock(prevCell, prevStockNum) : 0;
+              const qty = hasVal ? Math.max(0, val) : Math.max(0, prevCellEnding);
+              const rawInVal = Number(item[`in_${key}`]);
+              const hasItemIn = item[`in_${key}`] !== undefined && Number.isFinite(rawInVal);
               const inKg =
-                isEditedMonth && item[`in_${key}`] !== undefined
-                  ? Math.max(0, Number(item[`in_${key}`]) || 0)
+                (isEditedMonth || Boolean(item[`has_${key}`])) && hasItemIn
+                  ? Math.max(0, rawInVal)
                   : prevVal === null
                     ? qty
                     : qty > prevVal
                       ? qty - prevVal
                       : 0;
+              const rawPogVal = Number(item[`pog_${key}`]);
+              const hasItemPog = item[`pog_${key}`] !== undefined && Number.isFinite(rawPogVal);
               const pogKg =
-                isEditedMonth && item[`pog_${key}`] !== undefined
-                  ? Math.max(0, Number(item[`pog_${key}`]) || 0)
+                (isEditedMonth || Boolean(item[`has_${key}`])) && hasItemPog
+                  ? Math.max(0, rawPogVal)
                   : prevVal !== null && qty < prevVal
                     ? prevVal - qty
                     : 0;
-              monthPayload[key] = {
+              const idleKg = Number((prevStockNum - pogKg).toFixed(4));
+              const nextCell: MonthlyOpnameCell = {
                 in: inKg,
-                idle: qty,
+                idle: idleKg,
                 pog: pogKg,
                 updated_by: normalizeOpnameUpdatedBy(updSource),
                 ...(mergedWeeks ? { weeks: mergedWeeks } : {}),
               };
-              prevVal = qty;
+              monthPayload[key] = nextCell;
+              prevVal = computeCellEndingStock(nextCell, prevStockNum);
             } else {
               monthPayload[key] = null;
             }
           });
 
-          const updatedLog = {
+          const updatedLog: any = {
             doc_id: logId,
             _key: logId,
             partner_id: partner ? partner.doc_id : null,
@@ -450,12 +519,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             jan: monthPayload.jan || null,
             feb: monthPayload.feb || null,
             mar: monthPayload.mar || null,
+            ...(existingIdx < 0 || (existingLog as any)?._localOnly ? { _localOnly: true } : {}),
           };
 
           if (existingIdx >= 0) {
             nextLogs[existingIdx] = updatedLog;
           } else {
-            logIndexById.set(logId, nextLogs.length);
+            logIndexById.set(toValidDocId(logId), nextLogs.length);
+            logIndexByTuple.set(tupleKey, nextLogs.length);
             nextLogs.push(updatedLog);
           }
         }

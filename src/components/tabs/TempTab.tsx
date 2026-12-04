@@ -11,6 +11,7 @@ import { useFirebase } from "../../contexts/FirebaseContext";
 import {
   buildDefaultWeekConfig,
   buildNormalizedCollections,
+  computeCellEndingStock,
   formatToDDMMYYYY,
   formatWeekRangeShort,
   getDefaultMonthWeekRanges,
@@ -19,6 +20,7 @@ import {
   getWeekRangesForMonth,
   normalizeOpnameUpdatedBy,
   normalizeWeekConfigDoc,
+  recalculateWeeksIdle,
   rollupMonthCellFromWeeks,
   sanitizeWeeksMap,
   toStrictDivision,
@@ -203,8 +205,11 @@ export const TempTab: React.FC<TempTabProps> = ({
   const [activeCollection, setActiveCollection] = useState<CollectionKey>("opname_logs");
   const [viewMode, setViewMode] = useState<"table" | "json">("table");
   const isGlobalBa = useMemo(() => checkIsBusinessAnalyst(userData), [userData]);
-  const [activeDivision, setActiveDivision] = useState<"All" | "Field Corn" | "Vegetables">(() => {
+  const [activeDivision, setActiveDivision] = useState<
+    "All" | "Field Corn" | "Fresh Corn" | "Vegetables"
+  >(() => {
     const raw = String(userData?.group || userData?.division || "").toLowerCase();
+    if (raw.includes("fresh")) return "Fresh Corn";
     if (raw.includes("veg")) return "Vegetables";
     if (raw.includes("field")) return "Field Corn";
     return "All";
@@ -1074,10 +1079,24 @@ export const TempTab: React.FC<TempTabProps> = ({
         const qty = inv._mVals[mIdx] || 0;
         if (firstIdx === -1) firstIdx = mIdx;
         lastIdx = mIdx;
+        const prevStockNum = prev ?? 0;
+
+        if (inv._mWeeks[mIdx]) {
+          const rolled = rollupMonthCellFromWeeks(
+            inv._mWeeks[mIdx],
+            normalizeOpnameUpdatedBy(inv._mUpd[mIdx]),
+            prevStockNum,
+          );
+          if (rolled) {
+            monthCells[key] = rolled;
+            prev = computeCellEndingStock(rolled, prevStockNum);
+            return;
+          }
+        }
 
         const inKg = prev === null ? qty : qty > prev ? qty - prev : 0;
         const pogKg = prev !== null && qty < prev ? prev - qty : 0;
-        const idleKg = qty;
+        const idleKg = Number((prevStockNum - pogKg).toFixed(4));
 
         monthCells[key] = {
           in: inKg,
@@ -1094,7 +1113,7 @@ export const TempTab: React.FC<TempTabProps> = ({
       } else {
         monthCells.apr = {
           in: inv.stock_qty_kg,
-          idle: inv.stock_qty_kg,
+          idle: 0,
           pog: 0,
           updated_by: "sales",
         };
@@ -1179,6 +1198,8 @@ export const TempTab: React.FC<TempTabProps> = ({
       const divRaw = String(userData?.group || userData?.division || "").toLowerCase();
       if (userData?.isPublic) {
         setActiveDivision("All");
+      } else if (divRaw.includes("fresh")) {
+        setActiveDivision("Fresh Corn");
       } else if (divRaw.includes("veg")) {
         setActiveDivision("Vegetables");
       } else if (divRaw.includes("field")) {
@@ -1214,6 +1235,7 @@ export const TempTab: React.FC<TempTabProps> = ({
     if (matchedEmp) {
       if (
         matchedEmp.division_group === "Field Corn" ||
+        matchedEmp.division_group === "Fresh Corn" ||
         matchedEmp.division_group === "Vegetables" ||
         matchedEmp.division_group === "All"
       ) {
@@ -1222,7 +1244,8 @@ export const TempTab: React.FC<TempTabProps> = ({
       setSimulatedLoginEmpId(matchedEmp.doc_id);
     } else {
       const divRaw = String(userData.group || userData.division || "").toLowerCase();
-      if (divRaw.includes("veg")) setActiveDivision("Vegetables");
+      if (divRaw.includes("fresh")) setActiveDivision("Fresh Corn");
+      else if (divRaw.includes("veg")) setActiveDivision("Vegetables");
       else if (divRaw.includes("field")) setActiveDivision("Field Corn");
       else setActiveDivision("All");
       setSimulatedLoginEmpId("ADMIN_DIV");
@@ -1230,23 +1253,28 @@ export const TempTab: React.FC<TempTabProps> = ({
   }, [userData, isGlobalBa, empById, empByClean, employeesCol]);
 
   // Active simulated login employee scope:
-  // - Admin: melihat SEMUA data sesuai effectiveDivision (All, Field Corn, atau Vegetables)
+  // - Admin: melihat SEMUA data sesuai effectiveDivision (All, Field Corn, Fresh Corn, atau Vegetables)
   // - Sales (Lv.1 - Lv.4): melihat datanya sendiri + seluruh bawahannya (under)
   const activeLoginEmp = useMemo(
     () => (simulatedLoginEmpId !== "ADMIN_DIV" ? empById.get(simulatedLoginEmpId) || null : null),
     [simulatedLoginEmpId, empById],
   );
 
-  const effectiveDivision: "All" | "Field Corn" | "Vegetables" =
+  const effectiveDivision: "All" | "Field Corn" | "Fresh Corn" | "Vegetables" =
     activeLoginEmp &&
     (activeLoginEmp.division_group === "Field Corn" ||
+      activeLoginEmp.division_group === "Fresh Corn" ||
       activeLoginEmp.division_group === "Vegetables" ||
       activeLoginEmp.division_group === "All")
       ? activeLoginEmp.division_group
       : activeDivision;
 
-  const defaultStrictDivision: "Field Corn" | "Vegetables" =
-    effectiveDivision === "Vegetables" ? "Vegetables" : "Field Corn";
+  const defaultStrictDivision: "Field Corn" | "Fresh Corn" | "Vegetables" =
+    effectiveDivision === "Vegetables"
+      ? "Vegetables"
+      : effectiveDivision === "Fresh Corn"
+        ? "Fresh Corn"
+        : "Field Corn";
 
   const allowedEmpSet = useMemo(() => {
     if (activeLoginEmp) {
@@ -1389,19 +1417,17 @@ export const TempTab: React.FC<TempTabProps> = ({
 
       const { field, dir } = sortConfig;
       const mult = dir === "asc" ? 1 : -1;
+      const isOpnameCell = (v: any): v is MonthlyOpnameCell =>
+        Boolean(v && typeof v === "object" && "idle" in v);
       const getCellSortNum = (v: any): number | null => {
-        if (v === null || v === undefined) return -1;
-        if (typeof v === "object" && "idle" in v) {
-          const c = v as MonthlyOpnameCell;
-          if (opnameMetricView === "in") return c.in;
-          if (opnameMetricView === "idle") return c.idle;
-          if (opnameMetricView === "pog") return c.pog;
-          if (opnameMetricView === "updated_by") {
-            return normalizeOpnameUpdatedBy(c.updated_by) === "admin" ? 1 : 2;
-          }
-          return c.idle * 10000 + c.pog * 100 + c.in;
+        if (!isOpnameCell(v)) return null;
+        if (opnameMetricView === "in") return v.in;
+        if (opnameMetricView === "idle") return v.idle;
+        if (opnameMetricView === "pog") return v.pog;
+        if (opnameMetricView === "updated_by") {
+          return normalizeOpnameUpdatedBy(v.updated_by) === "admin" ? 1 : 2;
         }
-        return null;
+        return v.idle * 10000 + v.pog * 100 + v.in;
       };
 
       return [...filtered].sort((a, b) => {
@@ -1410,10 +1436,13 @@ export const TempTab: React.FC<TempTabProps> = ({
         if (Array.isArray(va) && Array.isArray(vb)) {
           return (va.length - vb.length) * mult;
         }
-        const na = getCellSortNum(va);
-        const nb = getCellSortNum(vb);
-        if (na !== null || nb !== null) {
-          return ((na ?? -1) - (nb ?? -1)) * mult;
+        if (isOpnameCell(va) || isOpnameCell(vb)) {
+          const na = getCellSortNum(va);
+          const nb = getCellSortNum(vb);
+          if (na === null && nb === null) return 0;
+          if (na === null) return 1;
+          if (nb === null) return -1;
+          return (na - nb) * mult;
         }
         if (typeof va === "number" && typeof vb === "number") {
           return (va - vb) * mult;
@@ -1446,13 +1475,21 @@ export const TempTab: React.FC<TempTabProps> = ({
   );
 
   const partnerDivMap = useMemo(() => {
-    const map = new Map<string, "Field Corn" | "Vegetables">();
+    const map = new Map<string, "Field Corn" | "Fresh Corn" | "Vegetables">();
     partnersCol.forEach((p) => {
-      if (p.division_group === "Field Corn" || p.division_group === "Vegetables") {
+      if (
+        p.division_group === "Field Corn" ||
+        p.division_group === "Fresh Corn" ||
+        p.division_group === "Vegetables"
+      ) {
         map.set(p.doc_id, p.division_group);
       } else if (p.pic_employee_id) {
         const picDiv = empDivMap.get(p.pic_employee_id);
-        if (picDiv === "Field Corn" || picDiv === "Vegetables") {
+        if (
+          picDiv === "Field Corn" ||
+          picDiv === "Fresh Corn" ||
+          picDiv === "Vegetables"
+        ) {
           map.set(p.doc_id, picDiv);
         }
       }
@@ -1512,13 +1549,21 @@ export const TempTab: React.FC<TempTabProps> = ({
       }
       if (l.checker_id && empDivMap.has(l.checker_id)) {
         const cDiv = empDivMap.get(l.checker_id);
-        if (cDiv === "Field Corn" || cDiv === "Vegetables") {
+        if (
+          cDiv === "Field Corn" ||
+          cDiv === "Fresh Corn" ||
+          cDiv === "Vegetables"
+        ) {
           return cDiv === effectiveDivision;
         }
       }
       const lotObj = lotById.get(l.lot_no);
       const lotDiv = lotObj?.hybrid_id ? hybridDivMap.get(lotObj.hybrid_id) : undefined;
-      if (lotDiv === "Field Corn" || lotDiv === "Vegetables") {
+      if (
+        lotDiv === "Field Corn" ||
+        lotDiv === "Fresh Corn" ||
+        lotDiv === "Vegetables"
+      ) {
         return lotDiv === effectiveDivision;
       }
       return true;
@@ -1555,7 +1600,11 @@ export const TempTab: React.FC<TempTabProps> = ({
       }
       const lotObj = lotById.get(d.lot_no);
       const lotDiv = lotObj?.hybrid_id ? hybridDivMap.get(lotObj.hybrid_id) : undefined;
-      if (lotDiv === "Field Corn" || lotDiv === "Vegetables") {
+      if (
+        lotDiv === "Field Corn" ||
+        lotDiv === "Fresh Corn" ||
+        lotDiv === "Vegetables"
+      ) {
         return lotDiv === effectiveDivision;
       }
       return true;
@@ -2731,10 +2780,26 @@ export const TempTab: React.FC<TempTabProps> = ({
       };
     }
 
+    const srcFiscalIdx = FISCAL_MONTH_COLS.findIndex((m) => m.key === carryoverSourceMonth);
+
     baseRows.forEach((row: any) => {
       const srcCell = row[carryoverSourceMonth];
       const tgtCell = row[carryoverTargetMonth];
-      const srcIdle = srcCell ? Number(srcCell.idle) || 0 : 0;
+
+      let srcEndingKg = 0;
+      if (srcFiscalIdx >= 0) {
+        let running = 0;
+        for (let i = 0; i <= srcFiscalIdx; i++) {
+          const mKey = FISCAL_MONTH_COLS[i].key;
+          const mCell = row[mKey];
+          if (mCell) {
+            running = computeCellEndingStock(mCell, running);
+          }
+        }
+        srcEndingKg = srcCell ? running : 0;
+      } else {
+        srcEndingKg = srcCell ? computeCellEndingStock(srcCell, 0) : 0;
+      }
 
       if (tgtCell) {
         skippedExistingCount += 1;
@@ -2746,7 +2811,7 @@ export const TempTab: React.FC<TempTabProps> = ({
         return;
       }
 
-      if (!srcCell || srcIdle <= 0) {
+      if (!srcCell || srcEndingKg <= 0) {
         skippedZeroCount += 1;
         return;
       }
@@ -2754,8 +2819,8 @@ export const TempTab: React.FC<TempTabProps> = ({
       const docId = String(row.doc_id || row._key || "").trim();
       if (!docId) return;
 
-      eligibleItems.push({ doc_id: docId, idleKg: srcIdle });
-      totalIdleKg += srcIdle;
+      eligibleItems.push({ doc_id: docId, idleKg: srcEndingKg });
+      totalIdleKg += srcEndingKg;
       if (sampleRows.length < 5) {
         sampleRows.push({
           doc_id: docId,
@@ -2765,7 +2830,7 @@ export const TempTab: React.FC<TempTabProps> = ({
               (row.partner_id ? partnerById.get(row.partner_id)?.partner_name : "") ||
               "-",
           ),
-          idleKg: srcIdle,
+          idleKg: srcEndingKg,
         });
       }
     });
@@ -3023,6 +3088,41 @@ export const TempTab: React.FC<TempTabProps> = ({
         const existingRow = prev.opname_logs?.[docId];
         if (!existingRow) return prev;
         const nextVal = metric === "updated_by" ? normalizeOpnameUpdatedBy(val) : val;
+        const curCell = existingRow.months?.[monthKey] || {
+          in: "",
+          idle: "",
+          pog: "",
+          updated_by: "sales",
+        };
+        let extraPatch: Record<string, any> = {};
+        if (metric === "pog") {
+          const targetFiscalIdx = FISCAL_MONTH_COLS.findIndex((m) => m.key === monthKey);
+          let prevMonthStock = 0;
+          for (let i = 0; i < targetFiscalIdx; i++) {
+            const mk = FISCAL_MONTH_COLS[i].key;
+            const mc = existingRow.months?.[mk];
+            if (
+              mc &&
+              (String(mc.in).trim() !== "" ||
+                String(mc.idle).trim() !== "" ||
+                String(mc.pog).trim() !== "" ||
+                Boolean(mc.weeks))
+            ) {
+              prevMonthStock = computeCellEndingStock(
+                {
+                  in: Number(mc.in) || 0,
+                  idle: Number(mc.idle) || 0,
+                  pog: Number(mc.pog) || 0,
+                },
+                prevMonthStock,
+              );
+            }
+          }
+          const pogNum = Math.max(0, Number(val) || 0);
+          extraPatch = {
+            idle: String(Number((prevMonthStock - pogNum).toFixed(4))),
+          };
+        }
         return {
           ...prev,
           opname_logs: {
@@ -3032,12 +3132,8 @@ export const TempTab: React.FC<TempTabProps> = ({
               months: {
                 ...existingRow.months,
                 [monthKey]: {
-                  ...(existingRow.months?.[monthKey] || {
-                    in: "",
-                    idle: "",
-                    pog: "",
-                    updated_by: "sales",
-                  }),
+                  ...curCell,
+                  ...extraPatch,
                   [metric]: nextVal,
                 },
               },
@@ -3078,18 +3174,61 @@ export const TempTab: React.FC<TempTabProps> = ({
           visit_date: defaultVisitDate,
           updated_by: normalizeOpnameUpdatedBy(curMonth.updated_by),
         };
-        const numVal = Math.max(0, Number(val) || 0);
+        const targetFiscalIdx = FISCAL_MONTH_COLS.findIndex((m) => m.key === monthKey);
+        let prevMonthStock = 0;
+        for (let i = 0; i < targetFiscalIdx; i++) {
+          const mk = FISCAL_MONTH_COLS[i].key;
+          const mc = existingRow.months?.[mk];
+          if (
+            mc &&
+            (String(mc.in).trim() !== "" ||
+              String(mc.idle).trim() !== "" ||
+              String(mc.pog).trim() !== "" ||
+              Boolean(mc.weeks))
+          ) {
+            prevMonthStock = computeCellEndingStock(
+              {
+                in: Number(mc.in) || 0,
+                idle: Number(mc.idle) || 0,
+                pog: Number(mc.pog) || 0,
+              },
+              prevMonthStock,
+            );
+          }
+        }
+        const curWkIdx = WEEK_KEYS.indexOf(weekKey);
+        let priorWeeksPog = 0;
+        for (let i = 0; i < curWkIdx; i++) {
+          const wcPrior = curWeeks[WEEK_KEYS[i]];
+          if (wcPrior) priorWeeksPog += Number(wcPrior.pog) || 0;
+        }
+        const carryoverBeforeWeek = Number((prevMonthStock - priorWeeksPog).toFixed(4));
+        const rawParsed = Number(val);
+        const safeRaw = Number.isFinite(rawParsed) ? rawParsed : 0;
+        const numVal = metric === "idle" ? safeRaw : Math.max(0, safeRaw);
+        const nextPog = metric === "pog" ? Number(numVal.toFixed(4)) : existingWc.pog;
         const nextWc: WeeklyOpnameCell = {
           ...existingWc,
           [metric]: Number(numVal.toFixed(4)),
+          ...(metric !== "idle"
+            ? { idle: Number((carryoverBeforeWeek - nextPog).toFixed(4)) }
+            : {}),
           visit_date: existingWc.visit_date || defaultVisitDate,
           updated_by: "sales",
         };
-        const nextWeeks = sanitizeWeeksMap({
+        const rawMergedWeeks = sanitizeWeeksMap({
           ...curWeeks,
           [weekKey]: nextWc,
         });
-        const rolled = rollupMonthCellFromWeeks(nextWeeks, "sales");
+        const nextWeeks =
+          metric !== "idle"
+            ? recalculateWeeksIdle(rawMergedWeeks, prevMonthStock)
+            : rawMergedWeeks;
+        const rolled = rollupMonthCellFromWeeks(
+          nextWeeks,
+          "sales",
+          metric !== "idle" ? prevMonthStock : undefined,
+        );
         return {
           ...prev,
           opname_logs: {
@@ -3360,12 +3499,22 @@ export const TempTab: React.FC<TempTabProps> = ({
         } else if (field === "shipped_qty_kg" || field === "initial_dr_kg") {
           next[field] = parsePastedNumber(rawVal) || "0";
         } else if (field === "crop_type") {
-          next.crop_type = rawVal.toLowerCase().includes("veg") ? "Vegetables" : "Field Corn";
+          const lower = rawVal.toLowerCase();
+          next.crop_type = lower.includes("fresh")
+            ? "Fresh Corn"
+            : lower.includes("veg")
+              ? "Vegetables"
+              : "Field Corn";
         } else if (field === "division_group") {
-          if (colKey === "employees" && rawVal.toLowerCase() === "all") {
+          const lower = rawVal.toLowerCase();
+          if (colKey === "employees" && lower === "all") {
             next.division_group = "All";
           } else {
-            next.division_group = rawVal.toLowerCase().includes("veg") ? "Vegetables" : "Field Corn";
+            next.division_group = lower.includes("fresh")
+              ? "Fresh Corn"
+              : lower.includes("veg")
+                ? "Vegetables"
+                : "Field Corn";
           }
         } else if (field === "status") {
           next.status = rawVal.toLowerCase().includes("non") ? "Nonaktif" : "Aktif";
@@ -4221,7 +4370,7 @@ export const TempTab: React.FC<TempTabProps> = ({
             {isGlobalBa && (
               <option value="ADMIN_DIV">
                 {effectiveDivision === "All"
-                  ? "Admin: Semua Data (Field Corn & Vegetables)"
+                  ? "Admin: Semua Data (Field Corn, Fresh Corn & Vegetables)"
                   : `Admin: Semua Data ${effectiveDivision} Saja`}
               </option>
             )}
@@ -5586,7 +5735,6 @@ export const TempTab: React.FC<TempTabProps> = ({
                                             />
                                             <input
                                               type="number"
-                                              min="0"
                                               step="0.01"
                                               placeholder="idl"
                                               title={`${wk.toUpperCase()} IDLE`}
@@ -5678,7 +5826,6 @@ export const TempTab: React.FC<TempTabProps> = ({
                                       />
                                       <input
                                         type="number"
-                                        min="0"
                                         step="0.01"
                                         placeholder="idl"
                                         value={cell.idle}
@@ -5758,7 +5905,6 @@ export const TempTab: React.FC<TempTabProps> = ({
                                               />
                                               <input
                                                 type="number"
-                                                min="0"
                                                 step="0.01"
                                                 placeholder="idl"
                                                 value={wc ? wc.idle : ""}
@@ -5854,14 +6000,31 @@ export const TempTab: React.FC<TempTabProps> = ({
                           <td className="py-2.5 px-3 font-semibold text-[#434655] whitespace-nowrap">
                             {l.crop_year}
                           </td>
-                          {opnameMetricView === "weeks" && weekFocusMonth !== "all" ? (
-                            (() => {
+                          {(() => {
+                            let runStock = 0;
+                            const monthEndingMap: Record<string, number> = {};
+                            const monthOpeningMap: Record<string, number> = {};
+                            FISCAL_MONTH_COLS.forEach(({ key: mKey }) => {
+                              monthOpeningMap[mKey] = runStock;
+                              const mc = l[mKey];
+                              if (mc) {
+                                runStock = computeCellEndingStock(mc, runStock);
+                              }
+                              monthEndingMap[mKey] = runStock;
+                            });
+
+                            if (opnameMetricView === "weeks" && weekFocusMonth !== "all") {
                               const cell = l[weekFocusMonth];
                               const updRole = cell ? normalizeOpnameUpdatedBy(cell.updated_by) : "sales";
+                              let wkRun = monthOpeningMap[weekFocusMonth] || 0;
                               return (
                                 <>
                                   {WEEK_KEYS.map((wk) => {
                                     const wc = cell?.weeks?.[wk];
+                                    if (wc) {
+                                      wkRun = computeCellEndingStock(wc, wkRun, { isWeekly: true });
+                                    }
+                                    const wkStock = wc ? wkRun : 0;
                                     return (
                                       <td
                                         key={`${weekFocusMonth}-${wk}`}
@@ -5872,14 +6035,15 @@ export const TempTab: React.FC<TempTabProps> = ({
                                             className="flex flex-col gap-0.5 text-[10px] bg-sky-50/80 px-2 py-1 rounded border border-sky-200"
                                             title={
                                               wc.visit_date
-                                                ? `Input ${wc.visit_date} (${wc.updated_by})`
-                                                : `Input ${wk.toUpperCase()} (${wc.updated_by})`
+                                                ? `Input ${wc.visit_date} (${wc.updated_by}) · Real Stock: ${wkStock} kg`
+                                                : `Input ${wk.toUpperCase()} (${wc.updated_by}) · Real Stock: ${wkStock} kg`
                                             }
                                           >
                                             <div className="flex items-center justify-between gap-1.5">
                                               <span className="text-blue-700 font-semibold">+{wc.in}</span>
-                                              <span className="text-amber-700 font-bold">s:{wc.idle}</span>
+                                              <span className={`font-bold ${wc.idle < 0 ? "text-rose-600" : "text-amber-700"}`}>idl:{wc.idle}</span>
                                               <span className="text-emerald-700 font-bold">p:{wc.pog}</span>
+                                              <span className="text-[#181a2c] font-extrabold">stk:{wkStock}</span>
                                             </div>
                                             {wc.visit_date && (
                                               <span className="text-[9px] text-[#747687]">
@@ -5900,9 +6064,13 @@ export const TempTab: React.FC<TempTabProps> = ({
                                       <div className="flex items-center justify-between gap-1.5 text-[10px] bg-[#f9f8ff] px-2 py-1 rounded border border-[#e8e6fc]">
                                         <span className="text-blue-700 font-semibold">in:{cell.in}</span>
                                         <span className="text-[#c0c2d4]">|</span>
-                                        <span className="text-amber-700 font-bold">idl:{cell.idle}</span>
+                                        <span className={`font-bold ${cell.idle < 0 ? "text-rose-600" : "text-amber-700"}`}>idl:{cell.idle}</span>
                                         <span className="text-[#c0c2d4]">|</span>
                                         <span className="text-emerald-700 font-bold">pog:{cell.pog}</span>
+                                        <span className="text-[#c0c2d4]">|</span>
+                                        <span className="text-[#181a2c] font-extrabold" title="Real Stock (In + Idle)">
+                                          stk:{monthEndingMap[weekFocusMonth] ?? 0}
+                                        </span>
                                         <span className="text-[#c0c2d4]">|</span>
                                         <span className="uppercase font-bold text-[#434655]">{updRole}</span>
                                       </div>
@@ -5912,155 +6080,171 @@ export const TempTab: React.FC<TempTabProps> = ({
                                   </td>
                                 </>
                               );
-                            })()
-                          ) : (
-                          FISCAL_MONTH_COLS.map(({ key }) => {
-                            const cell = l[key];
-                            if (opnameMetricView === "weeks") {
-                              return (
-                                <td
-                                  key={key}
-                                  className="py-2 px-2 border-l border-[#f4f2ff] whitespace-nowrap align-top"
-                                >
-                                  <div className="flex flex-col gap-1">
-                                    {WEEK_KEYS.map((wk) => {
-                                      const wc = cell?.weeks?.[wk];
-                                      if (wc) {
+                            }
+
+                            return FISCAL_MONTH_COLS.map(({ key }) => {
+                              const cell = l[key];
+                              const monthStock = monthEndingMap[key] ?? 0;
+                              if (opnameMetricView === "weeks") {
+                                let wkRun = monthOpeningMap[key] || 0;
+                                return (
+                                  <td
+                                    key={key}
+                                    className="py-2 px-2 border-l border-[#f4f2ff] whitespace-nowrap align-top"
+                                  >
+                                    <div className="flex flex-col gap-1">
+                                      {WEEK_KEYS.map((wk) => {
+                                        const wc = cell?.weeks?.[wk];
+                                        if (wc) {
+                                          wkRun = computeCellEndingStock(wc, wkRun, { isWeekly: true });
+                                          const wkStock = wkRun;
+                                          return (
+                                            <div
+                                              key={wk}
+                                              className="flex items-center gap-1.5 text-[10px] bg-sky-50/80 px-1.5 py-0.5 rounded border border-sky-200/80"
+                                              title={
+                                                wc.visit_date
+                                                  ? `Input ${wc.visit_date} (${wc.updated_by}) · Real Stock: ${wkStock} kg`
+                                                  : `Input ${wk.toUpperCase()} (${wc.updated_by}) · Real Stock: ${wkStock} kg`
+                                              }
+                                            >
+                                              <span className="font-bold text-sky-800 uppercase w-5">
+                                                {wk}
+                                              </span>
+                                              <span className="text-blue-700">+{wc.in}</span>
+                                              <span className={`font-bold ${wc.idle < 0 ? "text-rose-600" : "text-amber-700"}`}>
+                                                idl:{wc.idle}
+                                              </span>
+                                              <span className="text-emerald-700 font-bold">
+                                                p:{wc.pog}
+                                              </span>
+                                              <span className="text-[#181a2c] font-extrabold">
+                                                stk:{wkStock}
+                                              </span>
+                                              {wc.visit_date && (
+                                                <span className="text-[#747687]">
+                                                  ({wc.visit_date.slice(5)})
+                                                </span>
+                                              )}
+                                            </div>
+                                          );
+                                        }
                                         return (
                                           <div
                                             key={wk}
-                                            className="flex items-center gap-1.5 text-[10px] bg-sky-50/80 px-1.5 py-0.5 rounded border border-sky-200/80"
-                                            title={
-                                              wc.visit_date
-                                                ? `Input ${wc.visit_date} (${wc.updated_by})`
-                                                : `Input ${wk.toUpperCase()} (${wc.updated_by})`
-                                            }
+                                            className="flex items-center gap-1.5 text-[9.5px] text-[#9fa2bc] bg-[#fbfaff] px-1.5 py-0.5 rounded border border-dashed border-[#eae8fa]"
                                           >
-                                            <span className="font-bold text-sky-800 uppercase w-5">
-                                              {wk}
-                                            </span>
-                                            <span className="text-blue-700">+{wc.in}</span>
-                                            <span className="text-amber-700 font-bold">
-                                              s:{wc.idle}
-                                            </span>
-                                            <span className="text-emerald-700 font-bold">
-                                              p:{wc.pog}
-                                            </span>
-                                            {wc.visit_date && (
-                                              <span className="text-[#747687]">
-                                                ({wc.visit_date.slice(5)})
-                                              </span>
-                                            )}
+                                            <span className="font-bold uppercase w-5">{wk}</span>
+                                            <span>—</span>
                                           </div>
                                         );
-                                      }
-                                      return (
-                                        <div
-                                          key={wk}
-                                          className="flex items-center gap-1.5 text-[9.5px] text-[#9fa2bc] bg-[#fbfaff] px-1.5 py-0.5 rounded border border-dashed border-[#eae8fa]"
-                                        >
-                                          <span className="font-bold uppercase w-5">{wk}</span>
-                                          <span>—</span>
+                                      })}
+                                      {cell && (
+                                        <div className="text-[9.5px] text-[#5c6078] bg-[#f4f2ff]/70 px-1.5 py-0.5 rounded border border-[#e0e0fa] font-semibold">
+                                          Bulanan: in:{cell.in} · idl:{cell.idle} · pog:{cell.pog} · stk:{monthStock}
                                         </div>
-                                      );
-                                    })}
-                                    {cell && (
-                                      <div className="text-[9.5px] text-[#5c6078] bg-[#f4f2ff]/70 px-1.5 py-0.5 rounded border border-[#e0e0fa] font-semibold">
-                                        Bulanan: in:{cell.in} · idl:{cell.idle} · pog:{cell.pog}
-                                      </div>
-                                    )}
-                                  </div>
-                                </td>
-                              );
-                            }
-                            if (!cell) {
-                              return (
-                                <td
-                                  key={key}
-                                  className="py-2.5 px-3 text-center text-[#c0c2d4] border-l border-[#f4f2ff]"
-                                >
-                                  -
-                                </td>
-                              );
-                            }
-                            const updRole = normalizeOpnameUpdatedBy(cell.updated_by);
-                            if (opnameMetricView === "in") {
-                              return (
-                                <td
-                                  key={key}
-                                  className="py-2.5 px-3 text-right tabular-nums font-bold text-blue-700 border-l border-[#f4f2ff]"
-                                >
-                                  {cell.in}
-                                </td>
-                              );
-                            }
-                            if (opnameMetricView === "idle") {
-                              return (
-                                <td
-                                  key={key}
-                                  className="py-2.5 px-3 text-right tabular-nums font-bold text-amber-700 border-l border-[#f4f2ff]"
-                                >
-                                  {cell.idle}
-                                </td>
-                              );
-                            }
-                            if (opnameMetricView === "pog") {
-                              return (
-                                <td
-                                  key={key}
-                                  className="py-2.5 px-3 text-right tabular-nums font-bold text-emerald-700 border-l border-[#f4f2ff]"
-                                >
-                                  {cell.pog}
-                                </td>
-                              );
-                            }
-                            if (opnameMetricView === "updated_by") {
-                              return (
-                                <td
-                                  key={key}
-                                  className="py-2 px-3 text-center border-l border-[#f4f2ff] whitespace-nowrap"
-                                >
-                                  <span
-                                    className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                                      updRole === "admin"
-                                        ? "bg-violet-100 text-violet-700 border border-violet-200"
-                                        : "bg-teal-100 text-teal-700 border border-teal-200"
+                                      )}
+                                    </div>
+                                  </td>
+                                );
+                              }
+                              if (!cell) {
+                                return (
+                                  <td
+                                    key={key}
+                                    className="py-2.5 px-3 text-center text-[#c0c2d4] border-l border-[#f4f2ff]"
+                                  >
+                                    -
+                                  </td>
+                                );
+                              }
+                              const updRole = normalizeOpnameUpdatedBy(cell.updated_by);
+                              if (opnameMetricView === "in") {
+                                return (
+                                  <td
+                                    key={key}
+                                    className="py-2.5 px-3 text-right tabular-nums font-bold text-blue-700 border-l border-[#f4f2ff]"
+                                  >
+                                    {cell.in}
+                                  </td>
+                                );
+                              }
+                              if (opnameMetricView === "idle") {
+                                return (
+                                  <td
+                                    key={key}
+                                    className={`py-2.5 px-3 text-right tabular-nums font-bold border-l border-[#f4f2ff] ${
+                                      cell.idle < 0 ? "text-rose-600" : "text-amber-700"
                                     }`}
                                   >
-                                    {updRole}
-                                  </span>
-                                </td>
-                              );
-                            }
-                            const populatedWeeksCount = cell.weeks
-                              ? WEEK_KEYS.filter((wk) => Boolean(cell.weeks?.[wk]))
-                              : [];
-                            return (
-                              <td
-                                key={key}
-                                className="py-2 px-2.5 border-l border-[#f4f2ff] whitespace-nowrap"
-                              >
-                                <div className="flex flex-col gap-1">
-                                  <div className="flex items-center justify-between gap-1.5 text-[10px] leading-tight bg-[#f9f8ff] px-2 py-1 rounded border border-[#e8e6fc]">
-                                    <span className="text-blue-700 font-semibold" title="Stock In (kg)">
-                                      in:{cell.in}
-                                    </span>
-                                    <span className="text-[#c0c2d4]">|</span>
-                                    <span className="text-amber-700 font-bold" title="Idle / Sisa Stok (kg)">
-                                      idle:{cell.idle}
-                                    </span>
-                                    <span className="text-[#c0c2d4]">|</span>
-                                    <span className="text-emerald-700 font-bold" title="POG / Terserap (kg)">
-                                      pog:{cell.pog}
-                                    </span>
-                                    <span className="text-[#c0c2d4]">|</span>
+                                    {cell.idle}
+                                  </td>
+                                );
+                              }
+                              if (opnameMetricView === "pog") {
+                                return (
+                                  <td
+                                    key={key}
+                                    className="py-2.5 px-3 text-right tabular-nums font-bold text-emerald-700 border-l border-[#f4f2ff]"
+                                  >
+                                    {cell.pog}
+                                  </td>
+                                );
+                              }
+                              if (opnameMetricView === "updated_by") {
+                                return (
+                                  <td
+                                    key={key}
+                                    className="py-2 px-3 text-center border-l border-[#f4f2ff] whitespace-nowrap"
+                                  >
                                     <span
-                                      className={`px-1 py-0.2 rounded font-bold uppercase ${
+                                      className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                                         updRole === "admin"
-                                          ? "bg-violet-100 text-violet-700"
-                                          : "bg-teal-100 text-teal-700"
+                                          ? "bg-violet-100 text-violet-700 border border-violet-200"
+                                          : "bg-teal-100 text-teal-700 border border-teal-200"
                                       }`}
-                                      title="Diupdate oleh (admin / sales)"
+                                    >
+                                      {updRole}
+                                    </span>
+                                  </td>
+                                );
+                              }
+                              const populatedWeeksCount = cell.weeks
+                                ? WEEK_KEYS.filter((wk) => Boolean(cell.weeks?.[wk]))
+                                : [];
+                              return (
+                                <td
+                                  key={key}
+                                  className="py-2 px-2.5 border-l border-[#f4f2ff] whitespace-nowrap"
+                                >
+                                  <div className="flex flex-col gap-1">
+                                    <div className="flex items-center justify-between gap-1.5 text-[10px] leading-tight bg-[#f9f8ff] px-2 py-1 rounded border border-[#e8e6fc]">
+                                      <span className="text-blue-700 font-semibold" title="Stock In (kg)">
+                                        in:{cell.in}
+                                      </span>
+                                      <span className="text-[#c0c2d4]">|</span>
+                                      <span
+                                        className={`font-bold ${cell.idle < 0 ? "text-rose-600" : "text-amber-700"}`}
+                                        title="Idle / Sisa Carryover (kg)"
+                                      >
+                                        idle:{cell.idle}
+                                      </span>
+                                      <span className="text-[#c0c2d4]">|</span>
+                                      <span className="text-emerald-700 font-bold" title="POG / Terserap (kg)">
+                                        pog:{cell.pog}
+                                      </span>
+                                      <span className="text-[#c0c2d4]">|</span>
+                                      <span className="text-[#181a2c] font-extrabold" title="Real Stock = In + Idle (kg)">
+                                        stk:{monthStock}
+                                      </span>
+                                      <span className="text-[#c0c2d4]">|</span>
+                                      <span
+                                        className={`px-1 py-0.2 rounded font-bold uppercase ${
+                                          updRole === "admin"
+                                            ? "bg-violet-100 text-violet-700"
+                                            : "bg-teal-100 text-teal-700"
+                                        }`}
+                                        title="Diupdate oleh (admin / sales)"
                                     >
                                       {updRole}
                                     </span>
@@ -6081,8 +6265,8 @@ export const TempTab: React.FC<TempTabProps> = ({
                                 </div>
                               </td>
                             );
-                          })
-                          )}
+                          });
+                          })()}
                           <td className="py-2.5 px-3 text-right whitespace-nowrap font-sans">
                             <div className="inline-flex items-center gap-1.5">
                               <button
@@ -6827,7 +7011,7 @@ export const TempTab: React.FC<TempTabProps> = ({
                               division_group: e.target.value,
                             })
                           }
-                          placeholder="Field Corn / Vegetables"
+                          placeholder="Field Corn / Fresh Corn / Vegetables"
                           className="h-8 w-36 bg-white border border-emerald-300 focus:border-primary rounded-lg px-2 text-[11px] font-sans font-semibold outline-none"
                         />
                       </td>
@@ -6963,7 +7147,7 @@ export const TempTab: React.FC<TempTabProps> = ({
                                   division_group: e.target.value,
                                 })
                               }
-                              placeholder="Field Corn / Vegetables"
+                              placeholder="Field Corn / Fresh Corn / Vegetables"
                               className="h-8 w-36 bg-white border border-indigo-300 focus:border-primary rounded-lg px-2 text-[11px] font-sans font-semibold outline-none"
                             />
                           </td>
@@ -7209,6 +7393,7 @@ export const TempTab: React.FC<TempTabProps> = ({
                           className="h-8 bg-white border border-emerald-300 focus:border-primary rounded-lg px-2 text-[11px] font-semibold outline-none"
                         >
                           <option value="Field Corn">Field Corn</option>
+                          <option value="Fresh Corn">Fresh Corn</option>
                           <option value="Vegetables">Vegetables</option>
                           <option value="All">All</option>
                         </select>
@@ -7400,6 +7585,7 @@ export const TempTab: React.FC<TempTabProps> = ({
                               className="h-8 bg-white border border-indigo-300 focus:border-primary rounded-lg px-2 text-[11px] font-semibold outline-none"
                             >
                               <option value="Field Corn">Field Corn</option>
+                              <option value="Fresh Corn">Fresh Corn</option>
                               <option value="Vegetables">Vegetables</option>
                               <option value="All">All</option>
                             </select>

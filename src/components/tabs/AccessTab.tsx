@@ -230,6 +230,7 @@ export default function AccessTab({
             stock: true,
             pog: true,
             overview: true,
+            analyze: true,
             temp: true,
             access: true,
           }
@@ -239,6 +240,7 @@ export default function AccessTab({
             stock: true,
             pog: true,
             overview: false,
+            analyze: false,
             temp: false,
             access: false,
           };
@@ -435,7 +437,7 @@ export default function AccessTab({
               className="w-full h-10 px-3 rounded-xl bg-[#fbfaff] border border-[#e2e8f0] text-xs font-semibold text-[#181a2c] focus:outline-none focus:border-[#154be2] cursor-pointer"
             >
               <option value="field">Standar Tim Lapangan (4 Menu)</option>
-              <option value="full">Akses Penuh (7 Menu)</option>
+              <option value="full">Akses Penuh (8 Menu)</option>
             </select>
           </div>
 

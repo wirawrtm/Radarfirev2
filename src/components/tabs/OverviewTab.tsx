@@ -684,21 +684,33 @@ export default function OverviewTab({
         {/* KPI 4: Idle Stock */}
         <div className="bg-white p-4 rounded-[22px] shadow-[0_8px_24px_rgba(21,75,226,0.12)] hover:shadow-[0_16px_40px_rgba(21,75,226,0.22)] border border-[#154be2]/15 flex flex-col justify-between relative overflow-hidden group transition-all duration-300">
           <div className="absolute top-0 right-0 p-3 opacity-10 group-hover:scale-110 transition-transform">
-            <span className="material-symbols-outlined text-[36px] text-indigo-500">
+            <span
+              className={`material-symbols-outlined text-[36px] ${
+                overviewStats.totalIdleStock < 0 ? "text-rose-500" : "text-indigo-500"
+              }`}
+            >
               hourglass_empty
             </span>
           </div>
           <p className="text-[10px] md:text-[11px] font-extrabold text-[#5c648e] uppercase tracking-wider leading-none mb-1">
             IDLE STOCK
           </p>
-          <div className="mt-2 text-indigo-600 font-sans font-bold">
+          <div
+            className={`mt-2 font-sans font-bold ${
+              overviewStats.totalIdleStock < 0 ? "text-rose-600" : "text-indigo-600"
+            }`}
+          >
             <span className="text-2xl md:text-3xl font-extrabold tracking-tight">
               {
                 formatOverviewVal(overviewStats.totalIdleStock, overviewUseMt)
                   .valueStr
               }
             </span>
-            <span className="text-[10px] text-indigo-500 font-bold ml-1">
+            <span
+              className={`text-[10px] font-bold ml-1 ${
+                overviewStats.totalIdleStock < 0 ? "text-rose-500" : "text-indigo-500"
+              }`}
+            >
               {
                 formatOverviewVal(overviewStats.totalIdleStock, overviewUseMt)
                   .unit

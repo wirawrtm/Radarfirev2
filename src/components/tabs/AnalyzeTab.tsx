@@ -331,9 +331,7 @@ export default function AnalyzeTab({
         const qty = safeParseFloat(d.stock);
         existing.monthlyKg[fallbackCfg.prop].sellIn += qty;
         existing.monthlyKg[fallbackCfg.prop].ending += qty;
-        if (qty > 0) existing.monthlyKg[fallbackCfg.prop].idle += qty;
         existing.latestEndingKg += qty;
-        if (qty > 0) existing.latestIdleKg += qty;
       } else {
         let runningQty = 0;
         let hasStarted = false;
@@ -349,13 +347,14 @@ export default function AnalyzeTab({
               ? runningQty
               : 0;
           const openingVal = hasStarted ? runningQty : 0;
-          const pogVal = openingVal + inVal - endingVal;
+          const recordedPog = hasCell ? safeParseFloat(d["pog_" + cfg.prop]) : 0;
+          const pogVal = hasCell
+            ? (recordedPog > 0 ? recordedPog : Math.max(0, openingVal + inVal - endingVal))
+            : 0;
           const idleVal =
-            endingVal > 0 &&
-            pogVal === 0 &&
-            (hasCell ? inVal === 0 || endingVal === openingVal : hasStarted)
-              ? endingVal
-              : 0;
+            hasCell && d["idle_raw_" + cfg.prop] !== undefined
+              ? safeParseFloat(d["idle_raw_" + cfg.prop])
+              : Number((openingVal - Math.max(0, pogVal)).toFixed(4));
 
           if (hasCell || hasStarted) {
             existing.monthlyKg[cfg.prop].sellIn += inVal;
@@ -472,7 +471,6 @@ export default function AnalyzeTab({
         const qty = safeParseFloat(d.stock);
         buckets[fallbackCfg.prop].sellInKg += qty;
         buckets[fallbackCfg.prop].endingKg += qty;
-        if (qty > 0) buckets[fallbackCfg.prop].idleKg += qty;
         if (kioskClean) buckets[fallbackCfg.prop].activePartnerSet.add(kioskClean);
         if (
           kioskClean &&
@@ -495,13 +493,14 @@ export default function AnalyzeTab({
             ? runningQty
             : 0;
         const openingVal = hasStarted ? runningQty : 0;
-        const pogVal = openingVal + inVal - endingVal;
+        const recordedPog = hasCell ? safeParseFloat(d["pog_" + cfg.prop]) : 0;
+        const pogVal = hasCell
+          ? (recordedPog > 0 ? recordedPog : Math.max(0, openingVal + inVal - endingVal))
+          : 0;
         const idleVal =
-          endingVal > 0 &&
-          pogVal === 0 &&
-          (hasCell ? inVal === 0 || endingVal === openingVal : hasStarted)
-            ? endingVal
-            : 0;
+          hasCell && d["idle_raw_" + cfg.prop] !== undefined
+            ? safeParseFloat(d["idle_raw_" + cfg.prop])
+            : Number((openingVal - Math.max(0, pogVal)).toFixed(4));
 
         if (hasCell || hasStarted) {
           buckets[cfg.prop].openingKg += openingVal;
@@ -846,7 +845,7 @@ export default function AnalyzeTab({
               : compareMetric === "idle"
                 ? m.idleKg
                 : m.pogKg;
-        const safeKg = Math.max(0, kg);
+        const safeKg = compareMetric === "idle" ? kg : Math.max(0, kg);
         return {
           monthLabel: m.monthLabel,
           fullLabel: m.fullLabel,
@@ -920,7 +919,6 @@ export default function AnalyzeTab({
           const qty = safeParseFloat(d.stock);
           buckets[fallbackCfg.prop].sellInKg += qty;
           buckets[fallbackCfg.prop].endingKg += qty;
-          if (qty > 0) buckets[fallbackCfg.prop].idleKg += qty;
           return;
         }
 
@@ -936,13 +934,14 @@ export default function AnalyzeTab({
               ? runningQty
               : 0;
           const openingVal = hasStarted ? runningQty : 0;
-          const pogVal = openingVal + inVal - endingVal;
+          const recordedPog = hasCell ? safeParseFloat(d["pog_" + cfg.prop]) : 0;
+          const pogVal = hasCell
+            ? (recordedPog > 0 ? recordedPog : Math.max(0, openingVal + inVal - endingVal))
+            : 0;
           const idleVal =
-            endingVal > 0 &&
-            pogVal === 0 &&
-            (hasCell ? inVal === 0 || endingVal === openingVal : hasStarted)
-              ? endingVal
-              : 0;
+            hasCell && d["idle_raw_" + cfg.prop] !== undefined
+              ? safeParseFloat(d["idle_raw_" + cfg.prop])
+              : Number((openingVal - Math.max(0, pogVal)).toFixed(4));
 
           if (hasCell || hasStarted) {
             buckets[cfg.prop].sellInKg += inVal;
@@ -968,7 +967,7 @@ export default function AnalyzeTab({
               : compareMetric === "idle"
                 ? b.idleKg
                 : b.pogKg;
-        const safeKg = Math.max(0, kg);
+        const safeKg = compareMetric === "idle" ? kg : Math.max(0, kg);
         return {
           monthLabel: fm.label,
           fullLabel: fm.fullLabel,
@@ -978,7 +977,9 @@ export default function AnalyzeTab({
       });
     }
 
-    const activePts = points.filter((p) => p.totalKg > 0);
+    const activePts = points.filter((p) =>
+      compareMetric === "idle" ? p.totalKg !== 0 : p.totalKg > 0,
+    );
     const sumKg = points.reduce((s, p) => s + p.totalKg, 0);
     const avgKg = activePts.length > 0 ? sumKg / activePts.length : 0;
     const peakPoint =
@@ -1038,8 +1039,15 @@ export default function AnalyzeTab({
         ? Math.round((totalVisitedPartnerMonths / totalActivePartnerMonths) * 100)
         : 0;
 
+    const firstActiveMonth = monthlySeries.find(
+      (m) => m.openingKg > 0 || m.sellInKg > 0 || m.endingKg > 0 || m.pogKg > 0,
+    );
+    const initialOpeningKg = firstActiveMonth ? firstActiveMonth.openingKg : 0;
+    const overallDenom = initialOpeningKg + totalSellInKg;
     const overallPogRatePct =
-      totalSellInKg > 0 ? Math.max(0, (totalPogKg / totalSellInKg) * 100) : 0;
+      overallDenom > 0
+        ? Math.max(0, Math.min(100, (totalPogKg / overallDenom) * 100))
+        : 0;
     const latestIdlePct =
       latestActive && latestActive.endingKg > 0
         ? (latestActive.idleKg / latestActive.endingKg) * 100
@@ -1201,7 +1209,6 @@ export default function AnalyzeTab({
         const qty = safeParseFloat(d.stock);
         entry.months[fallbackCfg.prop].sellIn += qty;
         entry.months[fallbackCfg.prop].ending += qty;
-        if (qty > 0) entry.months[fallbackCfg.prop].idle += qty;
       } else {
         let runningQty = 0;
         let hasStarted = false;
@@ -1215,13 +1222,14 @@ export default function AnalyzeTab({
               ? runningQty
               : 0;
           const openingVal = hasStarted ? runningQty : 0;
-          const pogVal = openingVal + inVal - endingVal;
+          const recordedPog = hasCell ? safeParseFloat(d["pog_" + cfg.prop]) : 0;
+          const pogVal = hasCell
+            ? (recordedPog > 0 ? recordedPog : Math.max(0, openingVal + inVal - endingVal))
+            : 0;
           const idleVal =
-            endingVal > 0 &&
-            pogVal === 0 &&
-            (hasCell ? inVal === 0 || endingVal === openingVal : hasStarted)
-              ? endingVal
-              : 0;
+            hasCell && d["idle_raw_" + cfg.prop] !== undefined
+              ? safeParseFloat(d["idle_raw_" + cfg.prop])
+              : Number((openingVal - Math.max(0, pogVal)).toFixed(4));
 
           if (hasCell || hasStarted) {
             entry.months[cfg.prop].sellIn += inVal;
@@ -1263,7 +1271,8 @@ export default function AnalyzeTab({
       };
       rows.forEach((row) => {
         const kgVal = row.months[fm.prop]?.[matrixMetric] || 0;
-        point[row.cleanKey] = toChartUnit(Math.max(0, kgVal), overviewUseMt);
+        const safeMatrixKg = matrixMetric === "idle" ? kgVal : Math.max(0, kgVal);
+        point[row.cleanKey] = toChartUnit(safeMatrixKg, overviewUseMt);
       });
       return point;
     });
@@ -1533,7 +1542,7 @@ export default function AnalyzeTab({
             {fmtMetric(kpiSummary.totalPogKg, overviewUseMt)}
           </div>
           <p className="text-[11px] text-[#646987] mt-1 font-mono tabular-nums">
-            Sell-through {kpiSummary.overallPogRatePct.toFixed(1)}% dari total Sell-In
+            Sell-through {kpiSummary.overallPogRatePct.toFixed(1)}% dari stok tersedia
           </p>
         </div>
 
@@ -1544,7 +1553,11 @@ export default function AnalyzeTab({
           <div className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-[#181a2c]">
             {fmtMetric(kpiSummary.latestEndingKg, overviewUseMt)}
           </div>
-          <p className="text-[11px] text-[#646987] mt-1 font-mono tabular-nums">
+          <p
+            className={`text-[11px] mt-1 font-mono tabular-nums ${
+              kpiSummary.latestIdleKg < 0 ? "text-rose-600 font-semibold" : "text-[#646987]"
+            }`}
+          >
             Idle: {fmtMetric(kpiSummary.latestIdleKg, overviewUseMt)} (
             {kpiSummary.latestIdlePct.toFixed(1)}%)
           </p>
@@ -2085,7 +2098,7 @@ export default function AnalyzeTab({
                     offset={8}
                     formatter={(val: any) => {
                       const num = Number(val);
-                      if (!Number.isFinite(num) || num <= 0) return "";
+                      if (!Number.isFinite(num) || num === 0) return "";
                       return formatCompactAxis(num);
                     }}
                     style={{
@@ -2381,8 +2394,8 @@ export default function AnalyzeTab({
                             offset={8}
                             formatter={(val: any) => {
                               const num = Number(val);
-                              if (!Number.isFinite(num) || num <= 0) return "";
-                              if (!overviewUseMt && num >= 1000) {
+                              if (!Number.isFinite(num) || num === 0) return "";
+                              if (!overviewUseMt && Math.abs(num) >= 1000) {
                                 return `${(num / 1000).toFixed(1)}k`;
                               }
                               return Number.isInteger(num)
@@ -2491,7 +2504,11 @@ export default function AnalyzeTab({
                       <td className="py-2 px-2.5 text-right font-mono tabular-nums font-bold text-[#154be2] whitespace-nowrap">
                         {fmtMetric(m.pogKg, overviewUseMt)}
                       </td>
-                      <td className="py-2 px-2.5 text-right font-mono tabular-nums text-amber-700 whitespace-nowrap">
+                      <td
+                        className={`py-2 px-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
+                          m.idleKg < 0 ? "text-rose-600 font-semibold" : "text-amber-700"
+                        }`}
+                      >
                         {fmtMetric(m.idleKg, overviewUseMt)}
                       </td>
                       <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">

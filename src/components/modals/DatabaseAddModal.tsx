@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useFirebase } from "../../contexts/FirebaseContext";
 import {
   addDrShipmentFirestore,
@@ -7,7 +7,13 @@ import {
   addOpnameLogFirestore,
 } from "../../services/firestoreDb";
 import { extractExpFromLot } from "../../utils/formatters";
-import type { DivisionStrict, OpnameUpdatedBy } from "../../utils/firestoreNormalization";
+import {
+  computeCellEndingStock,
+  FISCAL_MONTH_COLS,
+  toValidDocId,
+  type DivisionStrict,
+  type OpnameUpdatedBy,
+} from "../../utils/firestoreNormalization";
 
 export type OperationalCollectionKey =
   | "opname_logs"
@@ -99,6 +105,45 @@ export const DatabaseAddModal: React.FC<DatabaseAddModalProps> = ({
   const [opIdleKg, setOpIdleKg] = useState("0");
   const [opPogKg, setOpPogKg] = useState("0");
   const [opUpdatedBy, setOpUpdatedBy] = useState<OpnameUpdatedBy>("sales");
+  const [isIdleManual, setIsIdleManual] = useState(false);
+
+  const fsHybrids = firestoreDataset?.hybrids || [];
+  const fsLots = firestoreDataset?.lots || [];
+  const fsDrShipments = firestoreDataset?.dr_shipments || [];
+  const fsOpnameLogs = firestoreDataset?.opname_logs || [];
+  const fsPartners = firestoreDataset?.partners || [];
+
+  const opCarryoverInfo = useMemo(() => {
+    const cleanLot = toValidDocId(String(opLotNo || "").toUpperCase(), "");
+    const cleanPartner = opPartnerId ? toValidDocId(opPartnerId) : null;
+    const cropYear = (opCropYear || "FY2026").trim() || "FY2026";
+    if (!cleanLot) {
+      return { priorCarryover: 0, hasMatchedLog: false, hasExistingMonth: false };
+    }
+    const matchedLog = fsOpnameLogs.find(
+      (l) =>
+        (l.partner_id ? toValidDocId(l.partner_id) : null) === cleanPartner &&
+        toValidDocId(l.lot_no) === cleanLot &&
+        ((l.crop_year || "FY2026").trim() || "FY2026") === cropYear,
+    );
+    if (!matchedLog) {
+      return { priorCarryover: 0, hasMatchedLog: false, hasExistingMonth: false };
+    }
+    const targetIdx = FISCAL_MONTH_COLS.findIndex((m) => m.key === opMonthKey);
+    let running = 0;
+    for (let i = 0; i < targetIdx; i++) {
+      const mk = FISCAL_MONTH_COLS[i].key;
+      const cell = matchedLog[mk];
+      if (cell) {
+        running = computeCellEndingStock(cell, running);
+      }
+    }
+    return {
+      priorCarryover: Number(running.toFixed(4)),
+      hasMatchedLog: true,
+      hasExistingMonth: Boolean(matchedLog[opMonthKey]),
+    };
+  }, [fsOpnameLogs, opPartnerId, opLotNo, opCropYear, opMonthKey]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -118,6 +163,7 @@ export const DatabaseAddModal: React.FC<DatabaseAddModalProps> = ({
     setOpIdleKg("0");
     setOpPogKg("0");
     setOpUpdatedBy("sales");
+    setIsIdleManual(false);
     if (hybridsCol.length > 0 && !selectedHybridId) {
       setSelectedHybridId(hybridsCol[0].doc_id);
       setDrHybridId(hybridsCol[0].doc_id);
@@ -130,6 +176,17 @@ export const DatabaseAddModal: React.FC<DatabaseAddModalProps> = ({
       setOpCheckerId(employeesCol[0].doc_id);
     }
   }, [isOpen, initialCollection, activeDivision, hybridsCol, partnersCol, employeesCol]);
+
+  useEffect(() => {
+    setIsIdleManual(false);
+  }, [opPartnerId, opLotNo, opMonthKey, opCropYear]);
+
+  useEffect(() => {
+    if (!isOpen || targetCol !== "opname_logs" || isIdleManual) return;
+    const pogNum = Math.max(0, Number(opPogKg) || 0);
+    const autoIdle = Number((opCarryoverInfo.priorCarryover - pogNum).toFixed(4));
+    setOpIdleKg(String(autoIdle));
+  }, [isOpen, targetCol, isIdleManual, opCarryoverInfo.priorCarryover, opPogKg]);
 
   // Auto-derive expired date when Lot No changes
   useEffect(() => {
@@ -154,12 +211,6 @@ export const DatabaseAddModal: React.FC<DatabaseAddModalProps> = ({
   }, [drLotNo, lotsCol]);
 
   if (!isOpen) return null;
-
-  const fsHybrids = firestoreDataset?.hybrids || [];
-  const fsLots = firestoreDataset?.lots || [];
-  const fsDrShipments = firestoreDataset?.dr_shipments || [];
-  const fsOpnameLogs = firestoreDataset?.opname_logs || [];
-  const fsPartners = firestoreDataset?.partners || [];
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -675,10 +726,12 @@ export const DatabaseAddModal: React.FC<DatabaseAddModalProps> = ({
                     </label>
                     <input
                       type="number"
-                      min="0"
                       step="0.01"
                       value={opIdleKg}
-                      onChange={(e) => setOpIdleKg(e.target.value)}
+                      onChange={(e) => {
+                        setIsIdleManual(true);
+                        setOpIdleKg(e.target.value);
+                      }}
                       className="w-full h-11 bg-[#fbf8ff] border border-[#edecff] focus:border-primary rounded-full px-3 text-xs font-semibold text-[#111] outline-none text-center"
                     />
                   </div>
@@ -695,6 +748,36 @@ export const DatabaseAddModal: React.FC<DatabaseAddModalProps> = ({
                       className="w-full h-11 bg-[#fbf8ff] border border-[#edecff] focus:border-primary rounded-full px-3 text-xs font-semibold text-[#111] outline-none text-center"
                     />
                   </div>
+                </div>
+
+                <div className="p-3 rounded-2xl bg-[#fbf8ff] border border-[#edecff] text-[11px] space-y-1">
+                  <div className="flex items-center justify-between text-[#635b6e]">
+                    <span>Carryover Bulan Sebelumnya</span>
+                    <span className="font-bold text-[#181a2c]">
+                      {opCarryoverInfo.priorCarryover.toLocaleString("id-ID")} Kg
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[#635b6e]">
+                    <span>Idle (Carryover - POG)</span>
+                    <span className="font-bold text-amber-700">
+                      {(Number(opIdleKg) || 0).toLocaleString("id-ID")} Kg
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between pt-1 border-t border-[#edecff] text-[#181a2c]">
+                    <span className="font-bold">Estimasi Real Stock Akhir</span>
+                    <span className="font-extrabold text-[#154be2]">
+                      {Math.max(
+                        0,
+                        Number(((Math.max(0, Number(opInKg) || 0)) + (Number(opIdleKg) || 0)).toFixed(4)),
+                      ).toLocaleString("id-ID")}{" "}
+                      Kg
+                    </span>
+                  </div>
+                  {opCarryoverInfo.hasExistingMonth && (
+                    <p className="text-[10px] text-amber-700 font-medium pt-0.5">
+                      Bulan ini sudah memiliki data tersimpan — menyimpan akan memperbarui bulan tersebut.
+                    </p>
+                  )}
                 </div>
               </>
             )}

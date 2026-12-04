@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   getDocsFromCache,
   increment,
@@ -26,11 +27,13 @@ import {
 } from "../firebase";
 import {
   clampStr,
+  computeCellEndingStock,
   FISCAL_MONTH_COLS,
   formatToDDMMYYYY,
   normalizeOpnameUpdatedBy,
   normalizeWeekConfigDoc,
   parseDDMMYYYYToIso,
+  recalculateWeeksIdle,
   rollupMonthCellFromWeeks,
   sanitizeMonthCell,
   sanitizeWeeksMap,
@@ -1511,7 +1514,19 @@ export async function saveBatchActivityToFirestore(
       cleanForMatch(e.username) === cleanForMatch(checkerName),
   );
   const cleanKiosk = cleanForMatch(kioskName);
+  const rawKioskLower = String(kioskName || "").trim().toLowerCase();
+  const explicitPartnerId = items
+    .map((it) => (it?.partner_id ? String(it.partner_id) : ""))
+    .find(Boolean);
   const partner =
+    (explicitPartnerId
+      ? currentDataset.partners.find((p) => p.doc_id === explicitPartnerId)
+      : undefined) ||
+    currentDataset.partners.find(
+      (p) =>
+        String(p.partner_name || "").trim().toLowerCase() === rawKioskLower &&
+        (!checker || p.pic_employee_id === checker.doc_id),
+    ) ||
     (checker
       ? currentDataset.partners.find(
           (p) =>
@@ -1526,18 +1541,109 @@ export async function saveBatchActivityToFirestore(
     ) ||
     currentDataset.partners.find((p) => cleanForMatch(p.partner_name) === cleanKiosk);
 
+  const realHybrids = currentDataset.hybrids.filter((h: any) => !h?._localOnly);
+  const realLots = currentDataset.lots.filter((l: any) => !l?._localOnly);
+  const realLogs = currentDataset.opname_logs.filter((l: any) => !l?._localOnly);
+
   const existingHybrids = new Map(
-    currentDataset.hybrids.map((h) => [cleanForMatch(h.hybrid_name), h]),
+    realHybrids.map((h) => [cleanForMatch(h.hybrid_name), h]),
   );
-  const existingHybridIds = new Set(currentDataset.hybrids.map((h) => toValidDocId(h.doc_id)));
-  const existingLots = new Set(currentDataset.lots.map((l) => toValidDocId(l.doc_id)));
+  const existingHybridIds = new Set(realHybrids.map((h) => toValidDocId(h.doc_id)));
+  const existingLots = new Set(realLots.map((l) => toValidDocId(l.doc_id)));
   const existingLogsMap = new Map(
-    currentDataset.opname_logs.map((l) => [toValidDocId(l.doc_id), l]),
+    realLogs.map((l) => [toValidDocId(l.doc_id), l]),
   );
+  const existingLogByTuple = new Map<string, OpnameLogFsDoc>();
+  realLogs.forEach((l) => {
+    const tKey = `${l.partner_id ? toValidDocId(l.partner_id) : "NO_PRT"}__${toValidDocId(l.lot_no)}__${clampStr(l.crop_year || "FY2026", 12, "FY2026")}`;
+    if (!existingLogByTuple.has(tKey)) {
+      existingLogByTuple.set(tKey, l);
+    }
+  });
+
+  // Verify live Firestore existence of parent partner/checker and target lots/logs
+  const checkLiveDoc = async (colName: string, docId: string) => {
+    const ref = doc(db, colName, docId);
+    try {
+      return await getDocFromServer(ref);
+    } catch {
+      try {
+        return await getDoc(ref);
+      } catch {
+        return null;
+      }
+    }
+  };
+
+  let verifiedPartnerId: string | null = partner ? toValidDocId(partner.doc_id, "") || null : null;
+  let verifiedCheckerId: string | null = checker ? toValidDocId(checker.doc_id, "") || null : null;
+
+  const [partnerSnap, checkerSnap] = await Promise.all([
+    verifiedPartnerId ? checkLiveDoc("partners", verifiedPartnerId) : Promise.resolve(null),
+    verifiedCheckerId ? checkLiveDoc("employees", verifiedCheckerId) : Promise.resolve(null),
+  ]);
+  if (verifiedPartnerId && partnerSnap && !partnerSnap.exists()) {
+    verifiedPartnerId = null;
+  }
+  if (verifiedCheckerId && checkerSnap && !checkerSnap.exists()) {
+    verifiedCheckerId = null;
+  }
+
+  const prtPart = verifiedPartnerId || toValidDocId(kioskName, "NO_PRT");
+  const chkPart = verifiedCheckerId || toValidDocId(checkerName, "NO_CHK");
+
+  const distinctLots = Array.from(
+    new Set(
+      items
+        .map((it) => toValidDocId(String(it?.lot || "").toUpperCase(), ""))
+        .filter(Boolean),
+    ),
+  );
+  const explicitItemDocIds = items
+    .map((it) => (it?.doc_id ? toValidDocId(String(it.doc_id), "") : ""))
+    .filter(Boolean);
+  const tupleMatchedLogIds = distinctLots
+    .map((lotNo) =>
+      existingLogByTuple.get(`${verifiedPartnerId || "NO_PRT"}__${lotNo}__FY2026`)?.doc_id || "",
+    )
+    .map((id) => toValidDocId(id, ""))
+    .filter(Boolean);
+  const candidateLogIds = Array.from(
+    new Set([
+      ...distinctLots.flatMap((lotNo) => [
+        toValidDocId(`${prtPart}_${lotNo}_${chkPart}_FY2026`),
+        toValidDocId(`${prtPart}_${lotNo}_FY2026`),
+      ]),
+      ...explicitItemDocIds,
+      ...tupleMatchedLogIds,
+    ]),
+  );
+
+  const [lotSnaps, logSnaps] = await Promise.all([
+    Promise.all(distinctLots.map(async (lotNo) => [lotNo, await checkLiveDoc("lots", lotNo)] as const)),
+    Promise.all(candidateLogIds.map(async (id) => [id, await checkLiveDoc("opname_logs", id)] as const)),
+  ]);
+
+  lotSnaps.forEach(([lotNo, snap]) => {
+    if (snap) {
+      if (snap.exists()) existingLots.add(lotNo);
+      else existingLots.delete(lotNo);
+    }
+  });
+  logSnaps.forEach(([id, snap]) => {
+    if (snap) {
+      if (snap.exists()) {
+        existingLogsMap.set(id, { doc_id: id, ...(snap.data() as any) } as OpnameLogFsDoc);
+      } else {
+        existingLogsMap.delete(id);
+      }
+    }
+  });
 
   const stage1Hybrids: any[] = [];
   const stage2Lots: any[] = [];
   const stage3Logs: any[] = [];
+  const verifiedHybridIds = new Set<string>();
 
   for (const item of items) {
     const lotNo = toValidDocId(String(item.lot || "").toUpperCase(), "");
@@ -1555,12 +1661,21 @@ export async function saveBatchActivityToFirestore(
     const hybName = clampStr(inferredHybrid.toUpperCase(), 100, "ADV808");
     const hybClean = cleanForMatch(hybName);
     let hyb = existingHybrids.get(hybClean);
+    if (hyb && !verifiedHybridIds.has(hyb.doc_id)) {
+      const hybSnap = await checkLiveDoc("hybrids", toValidDocId(hyb.doc_id));
+      if (hybSnap && !hybSnap.exists()) {
+        hyb = undefined;
+      } else if (hybSnap?.exists()) {
+        verifiedHybridIds.add(hyb.doc_id);
+      }
+    }
     if (!hyb) {
       let hybId = generateUniqueFsId("HYB");
       while (existingHybridIds.has(hybId)) {
         hybId = generateUniqueFsId("HYB");
       }
       existingHybridIds.add(hybId);
+      verifiedHybridIds.add(hybId);
       hyb = { doc_id: hybId, hybrid_name: hybName, crop_type: toStrictDivision(item.crops) };
       existingHybrids.set(hybClean, hyb);
       stage1Hybrids.push({
@@ -1590,19 +1705,24 @@ export async function saveBatchActivityToFirestore(
     }
 
     // Compute Fiscal Apr->Mar monthly cells from item month values
-    const prtPart = partner ? partner.doc_id : toValidDocId(kioskName, "NO_PRT");
-    const chkPart = checker ? checker.doc_id : toValidDocId(checkerName, "NO_CHK");
+    const explicitItemDocId = item?.doc_id ? toValidDocId(String(item.doc_id), "") : "";
     const preferredLogId = toValidDocId(`${prtPart}_${lotNo}_${chkPart}_FY2026`);
     const legacyLogId = toValidDocId(`${prtPart}_${lotNo}_FY2026`);
-    const matchedLog = existingLogsMap.get(preferredLogId) || existingLogsMap.get(legacyLogId);
-    const logId = matchedLog ? matchedLog.doc_id : preferredLogId;
+    const tupleLog = existingLogByTuple.get(`${verifiedPartnerId || "NO_PRT"}__${lotNo}__FY2026`);
+    const matchedLog =
+      (explicitItemDocId ? existingLogsMap.get(explicitItemDocId) : undefined) ||
+      existingLogsMap.get(preferredLogId) ||
+      existingLogsMap.get(legacyLogId) ||
+      (tupleLog ? existingLogsMap.get(toValidDocId(tupleLog.doc_id)) || tupleLog : undefined);
+    const logId = matchedLog ? toValidDocId(matchedLog.doc_id) : preferredLogId;
     const existingLog = matchedLog;
 
     const monthPayload: Record<string, MonthlyOpnameCell | null> = {};
     let prev: number | null = null;
     FISCAL_MONTH_COLS.forEach(({ key }) => {
       const isEditedMonth = Boolean(item[`edited_${key}`]);
-      const val = Number(item[key]);
+      const rawVal = Number(item[key]);
+      const val = Number.isFinite(rawVal) ? rawVal : 0;
       const itemWeeks = sanitizeWeeksMap(item[`weeks_${key}`]);
       const prevCell = existingLog?.[key];
       const existingWeeks = sanitizeWeeksMap(prevCell?.weeks);
@@ -1622,55 +1742,89 @@ export async function saveBatchActivityToFirestore(
             ? item[`upd_${key}`]
             : prevCell?.updated_by;
 
-        if (mergedWeeks && (itemWeeks || (!hasVal && existingWeeks))) {
+        const prevStockNum = prev ?? 0;
+
+        if (mergedWeeks && (itemWeeks || (!isEditedMonth && existingWeeks))) {
+          const syncedWeeks =
+            !itemWeeks && existingWeeks
+              ? recalculateWeeksIdle(mergedWeeks, prevStockNum) || mergedWeeks
+              : mergedWeeks;
           const rolled = rollupMonthCellFromWeeks(
-            mergedWeeks,
+            syncedWeeks,
             normalizeOpnameUpdatedBy(updSource),
+            prevStockNum,
           );
           if (rolled) {
             monthPayload[key] = rolled;
-            prev = rolled.idle;
+            prev = computeCellEndingStock(rolled, prevStockNum);
             return;
           }
         }
 
-        const qty = hasVal ? Math.max(0, val) : Math.max(0, prevCell?.idle || 0);
+        if (!isEditedMonth && !itemWeeks && prevCell) {
+          const preservedIn = Math.max(0, Number(prevCell.in) || 0);
+          const preservedPog = Math.max(0, Number(prevCell.pog) || 0);
+          const preservedIdle =
+            preservedIn === 0 && preservedPog === 0 && prev === null
+              ? Number((Number(prevCell.idle) || 0).toFixed(4))
+              : Number((prevStockNum - preservedPog).toFixed(4));
+          const preservedCell: MonthlyOpnameCell = {
+            in: preservedIn,
+            idle: preservedIdle,
+            pog: preservedPog,
+            updated_by: normalizeOpnameUpdatedBy(prevCell.updated_by || updSource),
+            ...(mergedWeeks ? { weeks: mergedWeeks } : {}),
+          };
+          monthPayload[key] = preservedCell;
+          prev = computeCellEndingStock(preservedCell, prevStockNum);
+          return;
+        }
+
+        const prevCellEnding = prevCell ? computeCellEndingStock(prevCell, prevStockNum) : 0;
+        const qty = hasVal ? Math.max(0, val) : Math.max(0, prevCellEnding);
+        const rawInVal = Number(item[`in_${key}`]);
+        const hasItemIn = item[`in_${key}`] !== undefined && Number.isFinite(rawInVal);
         const inKg =
-          isEditedMonth && item[`in_${key}`] !== undefined
-            ? Math.max(0, Number(item[`in_${key}`]) || 0)
+          (isEditedMonth || Boolean(item[`has_${key}`])) && hasItemIn
+            ? Math.max(0, rawInVal)
             : prev === null
               ? qty
               : qty > prev
                 ? qty - prev
                 : 0;
+        const rawPogVal = Number(item[`pog_${key}`]);
+        const hasItemPog = item[`pog_${key}`] !== undefined && Number.isFinite(rawPogVal);
         const pogKg =
-          isEditedMonth && item[`pog_${key}`] !== undefined
-            ? Math.max(0, Number(item[`pog_${key}`]) || 0)
+          (isEditedMonth || Boolean(item[`has_${key}`])) && hasItemPog
+            ? Math.max(0, rawPogVal)
             : prev !== null && qty < prev
               ? prev - qty
               : 0;
-        monthPayload[key] = {
+        const idleKg = Number((prevStockNum - pogKg).toFixed(4));
+        const nextCell: MonthlyOpnameCell = {
           in: inKg,
-          idle: qty,
+          idle: idleKg,
           pog: pogKg,
           updated_by: normalizeOpnameUpdatedBy(updSource),
           ...(mergedWeeks ? { weeks: mergedWeeks } : {}),
         };
-        prev = qty;
+        monthPayload[key] = nextCell;
+        prev = computeCellEndingStock(nextCell, prevStockNum);
       } else {
         monthPayload[key] = null;
       }
     });
 
+    const finalCheckerId = verifiedCheckerId || existingLog?.checker_id || null;
     stage3Logs.push({
       type: existingLog ? "update" : "create",
       colName: "opname_logs",
       docId: logId,
       data: {
         doc_id: logId,
-        partner_id: partner ? partner.doc_id : null,
+        partner_id: verifiedPartnerId,
         lot_no: lotNo,
-        checker_id: checker ? checker.doc_id : existingLog?.checker_id || null,
+        checker_id: finalCheckerId,
         crop_year: "FY2026",
         ...monthPayload,
         ownerUid,
@@ -2017,14 +2171,20 @@ export async function addOpnameLogFirestore(
   const legacyLogId = toValidDocId(`${partnerId || "NO_PRT"}_${lotNo}_${cropYear}`);
   const existingLog =
     params.existingLogs.find((l) => toValidDocId(l.doc_id) === preferredLogId) ||
-    params.existingLogs.find((l) => toValidDocId(l.doc_id) === legacyLogId);
+    params.existingLogs.find((l) => toValidDocId(l.doc_id) === legacyLogId) ||
+    params.existingLogs.find(
+      (l) =>
+        (l.partner_id ? toValidDocId(l.partner_id) : null) === partnerId &&
+        toValidDocId(l.lot_no) === lotNo &&
+        clampStr(l.crop_year || "FY2026", 12, "FY2026") === cropYear,
+    );
   const logId = existingLog ? toValidDocId(existingLog.doc_id) : preferredLogId;
 
   const cleanWeeks = sanitizeWeeksMap(params.weeks);
   const cell: MonthlyOpnameCell =
     (cleanWeeks ? rollupMonthCellFromWeeks(cleanWeeks, normalizeOpnameUpdatedBy(params.updatedBy)) : null) || {
       in: Math.max(0, Number(params.inKg) || 0),
-      idle: Math.max(0, Number(params.idleKg) || 0),
+      idle: Number((Number(params.idleKg) || 0).toFixed(4)),
       pog: Math.max(0, Number(params.pogKg) || 0),
       updated_by: normalizeOpnameUpdatedBy(params.updatedBy),
     };
@@ -2450,6 +2610,11 @@ export async function bulkAddOpnameLogsFirestore(
   const ownerUid = user?.uid || "public";
   const existingLotIds = new Set(existingLots.map((l) => toValidDocId(l.doc_id)));
   const existingLogsMap = new Map(existingLogs.map((l) => [toValidDocId(l.doc_id), l]));
+  const existingLogByTuple = new Map<string, OpnameLogFsDoc>();
+  existingLogs.forEach((l) => {
+    const tKey = `${l.partner_id ? toValidDocId(l.partner_id) : "NO_PRT"}__${toValidDocId(l.lot_no)}__${clampStr(l.crop_year || "FY2026", 12, "FY2026")}`;
+    if (!existingLogByTuple.has(tKey)) existingLogByTuple.set(tKey, l);
+  });
 
   const newLotOpsMap = new Map<string, any>();
   const logOpsMap = new Map<string, any>();
@@ -2488,8 +2653,11 @@ export async function bulkAddOpnameLogsFirestore(
       `${partnerId || "NO_PRT"}_${lotNo}_${checkerId || "NO_CHK"}_${cropYear}`,
     );
     const legacyLogId = toValidDocId(`${partnerId || "NO_PRT"}_${lotNo}_${cropYear}`);
+    const tupleKey = `${partnerId || "NO_PRT"}__${lotNo}__${cropYear}`;
     const existingLog =
-      existingLogsMap.get(preferredLogId) || existingLogsMap.get(legacyLogId);
+      existingLogsMap.get(preferredLogId) ||
+      existingLogsMap.get(legacyLogId) ||
+      existingLogByTuple.get(tupleKey);
     const logId = existingLog ? toValidDocId(existingLog.doc_id) : preferredLogId;
 
     if (existingLog) {
@@ -3195,19 +3363,18 @@ export async function consolidateOpnameMonthFirestore(
       continue;
     }
 
-    let priorIdle = 0;
+    let runningStock = 0;
     let foundPrior = false;
-    for (let i = targetFiscalIdx - 1; i >= 0; i--) {
+    for (let i = 0; i < targetFiscalIdx; i++) {
       const priorCell = log[FISCAL_MONTH_COLS[i].key];
       if (priorCell) {
-        priorIdle = Math.max(0, Number(priorCell.idle) || 0);
+        runningStock = computeCellEndingStock(priorCell, runningStock);
         foundPrior = true;
-        break;
       }
     }
 
-    if (foundPrior && priorIdle > 0) {
-      itemsToCarry.push({ doc_id: log.doc_id, idleKg: priorIdle });
+    if (foundPrior && runningStock > 0) {
+      itemsToCarry.push({ doc_id: log.doc_id, idleKg: runningStock });
     }
   }
 

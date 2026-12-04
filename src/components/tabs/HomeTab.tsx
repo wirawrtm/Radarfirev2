@@ -151,26 +151,36 @@ export default function HomeTab({
     [myKiosks, searchTerm],
   );
 
+  const selectedKioskObj = useMemo(() => {
+    const rawTarget = String(selectedKiosk || "").trim().toLowerCase();
+    const cleanTarget = cleanForMatch(selectedKiosk);
+    return (
+      myKiosks.find((k) => String(k.name || "").trim().toLowerCase() === rawTarget) ||
+      myKiosks.find((k) => cleanForMatch(k.name) === cleanTarget) ||
+      kiosks.find((k) => String(k.name || "").trim().toLowerCase() === rawTarget) ||
+      kiosks.find((k) => cleanForMatch(k.name) === cleanTarget)
+    );
+  }, [myKiosks, kiosks, selectedKiosk]);
+
+  const selectedPartnerId = selectedKioskObj?.doc_id || selectedKioskObj?.id || "";
+
   const selectedCategory = useMemo(
-    () =>
-      myKiosks.find(
-        (k) => cleanForMatch(k.name) === cleanForMatch(selectedKiosk),
-      )?.category ||
-      kiosks.find(
-        (k) => cleanForMatch(k.name) === cleanForMatch(selectedKiosk),
-      )?.category ||
-      "Uncategorized",
-    [myKiosks, kiosks, selectedKiosk],
+    () => selectedKioskObj?.category || "Uncategorized",
+    [selectedKioskObj],
   );
 
   const currentKioskItems = useMemo(
     () =>
-      workingData.filter(
-        (item) =>
+      workingData.filter((item) => {
+        if (selectedPartnerId && item.partner_id) {
+          return String(item.partner_id) === String(selectedPartnerId);
+        }
+        return (
           cleanForMatch(item.kiosk) === cleanForMatch(selectedKiosk) ||
-          matchNames(item.kiosk, selectedKiosk),
-      ),
-    [workingData, selectedKiosk],
+          matchNames(item.kiosk, selectedKiosk)
+        );
+      }),
+    [workingData, selectedKiosk, selectedPartnerId],
   );
 
   return (
@@ -300,6 +310,8 @@ export default function HomeTab({
                   className="col-span-2 h-14 bg-white shadow-[0_4px_16px_rgba(21,75,226,0.08)] rounded-full px-6 font-semibold text-xs outline-none focus:ring-1 focus:ring-primary/20 transition-all"
                   placeholder="Qty (Kg)"
                   type="number"
+                  min="0"
+                  step="any"
                 />
               </div>
 
@@ -513,6 +525,8 @@ export default function HomeTab({
                 disabled={
                   !lotNo ||
                   !qty ||
+                  isNaN(Number(qty)) ||
+                  Number(qty) < 0 ||
                   (isLotNotFound &&
                     (!manualHybrid ||
                       (manualHybrid === "CUSTOM" &&
@@ -522,6 +536,8 @@ export default function HomeTab({
                 className={`w-full h-14 rounded-full font-semibold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all active:scale-[0.98] ${
                   !lotNo ||
                   !qty ||
+                  isNaN(Number(qty)) ||
+                  Number(qty) < 0 ||
                   (isLotNotFound &&
                     (!manualHybrid ||
                       (manualHybrid === "CUSTOM" &&

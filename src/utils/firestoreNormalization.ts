@@ -854,7 +854,8 @@ export function buildNormalizedCollections(params: {
 
       const inKg = prev === null ? qty : qty > prev ? qty - prev : 0;
       const pogKg = prev !== null && qty < prev ? prev - qty : 0;
-      const idleKg = qty;
+      const prevStockNum = prev ?? 0;
+      const idleKg = Number((prevStockNum - pogKg).toFixed(4));
 
       monthCells[key] = {
         in: inKg,
@@ -870,7 +871,7 @@ export function buildNormalizedCollections(params: {
     } else {
       monthCells.apr = {
         in: inv.stock_qty_kg,
-        idle: inv.stock_qty_kg,
+        idle: 0,
         pog: 0,
         updated_by: "sales",
       };
@@ -1051,20 +1052,23 @@ export function hydrateDashboardFromNormalized(data: NormalizedDataset): {
       condition: "tetap",
     };
 
-    let latestIdle = 0;
-    let prevIdle: number | null = null;
+    let runningStock = 0;
+    let latestBalance = 0;
+    let prevBalance: number | null = null;
     let latestIn = 0;
     let hasAnyCell = false;
     let hasPositiveCell = false;
     let totalPog = 0;
     FISCAL_MONTH_COLS.forEach(({ key, mIdx }) => {
       const cell = log[key];
-      const val = cell ? safeParseFloat(cell.idle) : 0;
+      const rawIdleVal = cell ? safeParseFloat(cell.idle) : 0;
+      const val = cell ? computeCellEndingStock(cell, runningStock) : 0;
       const inVal = cell ? safeParseFloat(cell.in) : 0;
       const pogVal = cell ? safeParseFloat(cell.pog) : 0;
       row[key] = val;
       row[`in_${key}`] = inVal;
       row[`pog_${key}`] = pogVal;
+      row[`idle_raw_${key}`] = rawIdleVal;
       row[`has_${key}`] = Boolean(cell);
       row[`upd_${key}`] = cell ? normalizeOpnameUpdatedBy(cell.updated_by) : "";
       const sanitizedWeeks = cell?.weeks ? sanitizeWeeksMap(cell.weeks) : undefined;
@@ -1072,9 +1076,10 @@ export function hydrateDashboardFromNormalized(data: NormalizedDataset): {
         row[`weeks_${key}`] = sanitizedWeeks;
       }
       if (cell) {
-        if (hasAnyCell) prevIdle = latestIdle;
+        if (hasAnyCell) prevBalance = latestBalance;
         hasAnyCell = true;
-        latestIdle = val;
+        runningStock = val;
+        latestBalance = val;
         latestIn = inVal;
         if (val > 0) hasPositiveCell = true;
         totalPog += pogVal;
@@ -1083,15 +1088,15 @@ export function hydrateDashboardFromNormalized(data: NormalizedDataset): {
         row.stock = val;
       }
     });
-    if (row.stock === undefined) row.stock = latestIdle;
+    if (row.stock === undefined) row.stock = latestBalance;
     row.pog = totalPog;
-    if (hasAnyCell && latestIdle === 0 && !hasPositiveCell) {
+    if (hasAnyCell && latestBalance === 0 && !hasPositiveCell) {
       row.condition = "habis";
-    } else if (hasAnyCell && latestIdle === 0) {
+    } else if (hasAnyCell && latestBalance === 0) {
       row.condition = "habis";
-    } else if (prevIdle !== null && latestIdle === prevIdle && latestIn === 0) {
+    } else if (prevBalance !== null && latestBalance === prevBalance && latestIn === 0) {
       row.condition = "tetap";
-    } else if (prevIdle === null && latestIdle > 0) {
+    } else if (prevBalance === null && latestBalance > 0 && latestIn === 0) {
       row.condition = "tetap";
     } else {
       row.condition = "aktif";
@@ -1304,7 +1309,7 @@ export function sanitizeWeeksMap(
     const pogVal = Number(w.pog);
     result[wk] = {
       in: Number.isFinite(inVal) && inVal > 0 ? Number(inVal.toFixed(4)) : 0,
-      idle: Number.isFinite(idleVal) && idleVal > 0 ? Number(idleVal.toFixed(4)) : 0,
+      idle: Number.isFinite(idleVal) ? Number(idleVal.toFixed(4)) : 0,
       pog: Number.isFinite(pogVal) && pogVal > 0 ? Number(pogVal.toFixed(4)) : 0,
       visit_date: clampStr(toIsoDateStr(w.visit_date) || "", 20),
       updated_by: normalizeOpnameUpdatedBy(w.updated_by),
@@ -1327,9 +1332,74 @@ export function getLatestPopulatedWeek(
   return null;
 }
 
+export function computeCellEndingStock(
+  cell:
+    | Pick<MonthlyOpnameCell, "in" | "idle" | "pog">
+    | Pick<WeeklyOpnameCell, "in" | "idle" | "pog">
+    | null
+    | undefined,
+  prevStock = 0,
+  options?: { isWeekly?: boolean },
+): number {
+  const prev = Number.isFinite(Number(prevStock)) ? Math.max(0, Number(prevStock)) : 0;
+  if (!cell) return prev;
+  const inKg = safeParseFloat(cell.in);
+  const idleKg = safeParseFloat(cell.idle);
+  const pogKg = safeParseFloat(cell.pog);
+
+  // Within a month (W1 -> W2 -> W3 -> W4), previous week's new `in` flows into next week's
+  // opening stock while `idle` only tracks remaining carryover from the previous month.
+  if (options?.isWeekly) {
+    if (prev === 0 && pogKg === 0 && idleKg > 0 && idleKg !== inKg) {
+      return Number((inKg + idleKg).toFixed(4));
+    }
+    if (inKg > 0 || pogKg > 0 || prev > 0) {
+      return Math.max(0, Number((prev + inKg - pogKg).toFixed(4)));
+    }
+    return Math.max(0, Number(idleKg.toFixed(4)));
+  }
+
+  // Monthly rule: Real Stock = max(0, Stock In + Idle), where Idle = Carryover - POG (can be negative).
+  if (inKg === 0 && pogKg === 0) {
+    return Math.max(0, Number(idleKg.toFixed(4)));
+  }
+  if (idleKg !== 0) {
+    return Math.max(0, Number((inKg + idleKg).toFixed(4)));
+  }
+  const excessPogFromIn = Math.max(0, Number((pogKg - prev).toFixed(4)));
+  const remainingIn = Math.max(0, Number((inKg - excessPogFromIn).toFixed(4)));
+  return Number(remainingIn.toFixed(4));
+}
+
+export function recalculateWeeksIdle(
+  rawWeeks: Partial<Record<WeekKey, WeeklyOpnameCell>> | null | undefined,
+  monthOpeningStock = 0,
+): Partial<Record<WeekKey, WeeklyOpnameCell>> | undefined {
+  const weeks = sanitizeWeeksMap(rawWeeks);
+  if (!weeks) return undefined;
+
+  let remainingCarryover = Number.isFinite(Number(monthOpeningStock))
+    ? Math.max(0, Number(monthOpeningStock))
+    : 0;
+
+  const updated: Partial<Record<WeekKey, WeeklyOpnameCell>> = {};
+  WEEK_KEYS.forEach((wk) => {
+    const wc = weeks[wk];
+    if (!wc) return;
+    remainingCarryover = Number((remainingCarryover - wc.pog).toFixed(4));
+    updated[wk] = {
+      ...wc,
+      idle: remainingCarryover,
+    };
+  });
+
+  return updated;
+}
+
 export function rollupMonthCellFromWeeks(
   rawWeeks: Partial<Record<WeekKey, WeeklyOpnameCell>> | null | undefined,
   fallbackUpdatedBy: OpnameUpdatedBy = "sales",
+  prevMonthStock?: number,
 ): MonthlyOpnameCell | null {
   const weeks = sanitizeWeeksMap(rawWeeks);
   if (!weeks) return null;
@@ -1347,7 +1417,12 @@ export function rollupMonthCellFromWeeks(
   });
 
   const latest = getLatestPopulatedWeek(weeks);
-  const idleVal = latest ? latest.cell.idle : 0;
+  const idleVal =
+    prevMonthStock !== undefined && Number.isFinite(Number(prevMonthStock))
+      ? Number((Math.max(0, Number(prevMonthStock)) - totalPog).toFixed(4))
+      : latest
+        ? latest.cell.idle
+        : 0;
 
   return {
     in: Number(totalIn.toFixed(4)),
@@ -1366,7 +1441,7 @@ export function sanitizeMonthCell(rawCell: any): MonthlyOpnameCell | null {
   const pogVal = Number(rawCell.pog);
   return {
     in: Number.isFinite(inVal) && inVal > 0 ? Number(inVal.toFixed(4)) : 0,
-    idle: Number.isFinite(idleVal) && idleVal > 0 ? Number(idleVal.toFixed(4)) : 0,
+    idle: Number.isFinite(idleVal) ? Number(idleVal.toFixed(4)) : 0,
     pog: Number.isFinite(pogVal) && pogVal > 0 ? Number(pogVal.toFixed(4)) : 0,
     updated_by: normalizeOpnameUpdatedBy(rawCell.updated_by),
     ...(weeks ? { weeks } : {}),

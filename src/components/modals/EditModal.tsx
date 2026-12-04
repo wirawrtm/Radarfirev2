@@ -2,10 +2,12 @@ import React, { useEffect, useMemo, useState } from "react";
 import { MONTH_KEYS } from "../../utils/constants";
 import { safeParseFloat } from "../../utils/formatters";
 import {
+  computeCellEndingStock,
   formatWeekRangeShort,
   getTodayIsoLocal,
   getWeekRangeDayCount,
   getWeekRangesForMonth,
+  recalculateWeeksIdle,
   resolveMonthAndWeekFromDate,
   rollupMonthCellFromWeeks,
   sanitizeWeeksMap,
@@ -113,55 +115,101 @@ export const EditModal: React.FC<EditModalProps> = ({
   );
 
   const priorStockInfo = useMemo(() => {
-    let prevLabel = "";
-    let prevVal = 0;
-
     if (!item) {
-      return { prevLabel: "AWAL", prevVal: 0 };
+      return { prevLabel: "AWAL", prevVal: 0, monthOpeningStock: 0, priorWeeksPog: 0, priorWeeksIn: 0 };
     }
 
-    // 1. Check earlier weeks within the same month first
-    const existingWeeks = sanitizeWeeksMap(item[`weeks_${targetMonthKey}`]);
-    const curWeekIdx = WEEK_KEYS.indexOf(selectedWeek);
-    if (existingWeeks && curWeekIdx > 0) {
-      for (let i = curWeekIdx - 1; i >= 0; i--) {
-        const wk = WEEK_KEYS[i];
-        const wCell = existingWeeks[wk];
-        if (wCell) {
-          return {
-            prevLabel: `${targetMonthKey.toUpperCase()} · ${wk.toUpperCase()}`,
-            prevVal: safeParseFloat(wCell.idle),
-          };
-        }
-      }
-    }
-
-    // 2. Fallback to latest populated prior fiscal month
+    // Determine physical stock coming into targetMonthKey from prior fiscal/calendar month
+    let monthOpeningLabel = "AWAL";
+    let monthOpeningStock = 0;
+    let foundPriorMonth = false;
     const curFiscalIdx = FISCAL_MONTH_KEYS.indexOf(targetMonthKey);
     for (let i = curFiscalIdx - 1; i >= 0; i--) {
       const mk = FISCAL_MONTH_KEYS[i];
       if (item[`has_${mk}`]) {
+        monthOpeningLabel = mk.toUpperCase();
+        monthOpeningStock = safeParseFloat(item[mk]);
+        foundPriorMonth = true;
+        break;
+      }
+    }
+    if (!foundPriorMonth) {
+      monthOpeningLabel = "AWAL";
+      monthOpeningStock = 0;
+    }
+
+    const legacyIn = safeParseFloat(item[`in_${targetMonthKey}`]);
+    const legacyOut = safeParseFloat(item[`pog_${targetMonthKey}`]);
+    const hasLegacyMonthlyOnly = Boolean(
+      !item[`weeks_${targetMonthKey}`] &&
+        item[`has_${targetMonthKey}`] &&
+        item[`upd_${targetMonthKey}`] === "sales" &&
+        (legacyIn > 0 || legacyOut > 0),
+    );
+
+    // Step through earlier weeks within targetMonthKey to find prior week's physical stock & cumulative IN/POG
+    const parsedExistingWeeks = sanitizeWeeksMap(item[`weeks_${targetMonthKey}`]);
+    const effectivePriorWeeks: Partial<Record<WeekKey, WeeklyOpnameCell>> | undefined =
+      parsedExistingWeeks ||
+      (hasLegacyMonthlyOnly
+        ? {
+            w1: {
+              in: legacyIn,
+              idle: Number((monthOpeningStock - legacyOut).toFixed(4)),
+              pog: legacyOut,
+              visit_date: monthWeekRanges.w1?.start || getTodayIsoLocal(),
+              updated_by: "sales",
+            },
+          }
+        : undefined);
+    const curWeekIdx = WEEK_KEYS.indexOf(selectedWeek);
+    let priorWeeksPog = 0;
+    let priorWeeksIn = 0;
+    if (effectivePriorWeeks && curWeekIdx > 0) {
+      let running = monthOpeningStock;
+      let lastWk: WeekKey | null = null;
+      for (let i = 0; i < curWeekIdx; i++) {
+        const wk = WEEK_KEYS[i];
+        const wCell = effectivePriorWeeks[wk];
+        if (wCell) {
+          running = computeCellEndingStock(wCell, running, { isWeekly: true });
+          priorWeeksPog += safeParseFloat(wCell.pog);
+          priorWeeksIn += safeParseFloat(wCell.in);
+          lastWk = wk;
+        }
+      }
+      if (lastWk) {
         return {
-          prevLabel: mk.toUpperCase(),
-          prevVal: safeParseFloat(item[mk]),
+          prevLabel: `${targetMonthKey.toUpperCase()} · ${lastWk.toUpperCase()}`,
+          prevVal: running,
+          monthOpeningStock,
+          priorWeeksPog: Number(priorWeeksPog.toFixed(4)),
+          priorWeeksIn: Number(priorWeeksIn.toFixed(4)),
+          hasLegacyPreservedInW1: hasLegacyMonthlyOnly && selectedWeek !== "w1",
         };
       }
     }
 
-    // 3. Fallback to previous calendar month field
-    const calIdx = MONTH_KEYS.indexOf(targetMonthKey);
-    const fallbackPrevIdx = calIdx <= 0 ? 11 : calIdx - 1;
-    const fallbackPrevKey = MONTH_KEYS[fallbackPrevIdx];
-    prevLabel = fallbackPrevKey.toUpperCase();
-    if (item[fallbackPrevKey] !== undefined) {
-      prevVal = safeParseFloat(item[fallbackPrevKey]);
-    }
-    return { prevLabel, prevVal };
-  }, [item, targetMonthKey, selectedWeek]);
+    return {
+      prevLabel: monthOpeningLabel,
+      prevVal: monthOpeningStock,
+      monthOpeningStock,
+      priorWeeksPog: 0,
+      priorWeeksIn: 0,
+      hasLegacyPreservedInW1: false,
+    };
+  }, [item, targetMonthKey, selectedWeek, monthWeekRanges]);
 
   if (!isOpen) return null;
 
-  const { prevLabel, prevVal } = priorStockInfo;
+  const {
+    prevLabel,
+    prevVal,
+    monthOpeningStock,
+    priorWeeksPog,
+    priorWeeksIn,
+    hasLegacyPreservedInW1,
+  } = priorStockInfo;
   const activeRange = monthWeekRanges[selectedWeek];
   const activeDaysCount = getWeekRangeDayCount(activeRange);
 
@@ -175,43 +223,72 @@ export const EditModal: React.FC<EditModalProps> = ({
   const stockOutNum =
     stockOut.trim() === "" || isInvalidOut ? 0 : Number(stockOut) || 0;
 
-  const rawIdleOnly = prevVal - stockOutNum;
-  const calculatedIdle = Math.max(0, Number(rawIdleOnly.toFixed(4)));
   const rawTotalStock = prevVal + stockInNum - stockOutNum;
   const isDeficit = rawTotalStock < 0;
   const calculatedTotalStock = Math.max(0, Number(rawTotalStock.toFixed(4)));
+  const carryoverBeforeWeek = Number((monthOpeningStock - priorWeeksPog).toFixed(4));
+  const calculatedIdle = Number((carryoverBeforeWeek - stockOutNum).toFixed(4));
+  const cumulativeMonthIn = Number((priorWeeksIn + stockInNum).toFixed(4));
 
   const handleSaveClick = () => {
     if (isSaving || isInvalidIn || isInvalidOut || isDeficit) return;
 
     const existingWeeks = sanitizeWeeksMap(item?.[`weeks_${targetMonthKey}`]) || {};
+    const legacySeed: Partial<Record<WeekKey, WeeklyOpnameCell>> =
+      hasLegacyPreservedInW1 && !existingWeeks.w1
+        ? {
+            w1: {
+              in: safeParseFloat(item?.[`in_${targetMonthKey}`]),
+              idle: Number(
+                (
+                  monthOpeningStock - safeParseFloat(item?.[`pog_${targetMonthKey}`])
+                ).toFixed(4),
+              ),
+              pog: safeParseFloat(item?.[`pog_${targetMonthKey}`]),
+              visit_date: monthWeekRanges.w1?.start || getTodayIsoLocal(),
+              updated_by: "sales",
+            },
+          }
+        : {};
     const weekCell: WeeklyOpnameCell = {
       in: stockInNum,
-      idle: calculatedTotalStock,
+      idle: calculatedIdle,
       pog: stockOutNum,
       visit_date: visitDate || getTodayIsoLocal(),
       updated_by: "sales",
     };
-    const mergedWeeks = sanitizeWeeksMap({
-      ...existingWeeks,
-      [selectedWeek]: weekCell,
-    });
+    const mergedWeeks =
+      recalculateWeeksIdle(
+        {
+          ...legacySeed,
+          ...existingWeeks,
+          [selectedWeek]: weekCell,
+        },
+        monthOpeningStock,
+      ) ||
+      sanitizeWeeksMap({
+        ...legacySeed,
+        ...existingWeeks,
+        [selectedWeek]: weekCell,
+      });
     const rolled =
-      rollupMonthCellFromWeeks(mergedWeeks, "sales") || {
+      rollupMonthCellFromWeeks(mergedWeeks, "sales", monthOpeningStock) || {
         in: stockInNum,
-        idle: calculatedTotalStock,
+        idle: calculatedIdle,
         pog: stockOutNum,
         updated_by: "sales" as const,
         weeks: { [selectedWeek]: weekCell },
       };
 
-    onSave(item.id, String(rolled.idle), {
+    const monthEndingStock = computeCellEndingStock(rolled, monthOpeningStock);
+
+    onSave(item.id, String(monthEndingStock), {
       _targetMonthKey: targetMonthKey,
       _targetWeekKey: selectedWeek,
-      [targetMonthKey]: rolled.idle,
+      [targetMonthKey]: monthEndingStock,
       [`in_${targetMonthKey}`]: rolled.in,
       [`pog_${targetMonthKey}`]: rolled.pog,
-      [`idle_${targetMonthKey}`]: rolled.idle,
+      [`idle_raw_${targetMonthKey}`]: rolled.idle,
       [`has_${targetMonthKey}`]: true,
       [`edited_${targetMonthKey}`]: true,
       [`upd_${targetMonthKey}`]: rolled.updated_by,
@@ -301,6 +378,12 @@ export const EditModal: React.FC<EditModalProps> = ({
             </span>
           </div>
 
+          {hasLegacyPreservedInW1 && (
+            <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-[10px] font-medium text-amber-800">
+              Data bulanan sebelumnya di {targetMonthKey.toUpperCase()} tetap dipertahankan di W1 agar tidak tertimpa.
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1">
               <label className="text-[10px] text-[#8E94B7] font-bold uppercase tracking-wider ml-1 block">
@@ -347,12 +430,16 @@ export const EditModal: React.FC<EditModalProps> = ({
                   Idle ({selectedWeek.toUpperCase()})
                 </span>
                 <span className="text-[10px] font-medium text-[#635b6e] block mt-0.5">
-                  {prevVal} − {stockOutNum} Kg
+                  Carryover {carryoverBeforeWeek} − Out {stockOutNum} Kg
                 </span>
               </div>
               <span
                 className={`text-sm font-extrabold shrink-0 ${
-                  rawIdleOnly < 0 ? "text-amber-600" : "text-slate-700"
+                  calculatedIdle > 0
+                    ? "text-amber-700"
+                    : calculatedIdle < 0
+                      ? "text-rose-600"
+                      : "text-slate-500"
                 }`}
               >
                 {calculatedIdle} Kg
@@ -364,10 +451,12 @@ export const EditModal: React.FC<EditModalProps> = ({
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <span className="text-[10px] text-[#8E94B7] font-bold uppercase tracking-wider block">
-                  Saldo Akhir ({selectedWeek.toUpperCase()})
+                  Real Stock ({selectedWeek.toUpperCase()})
                 </span>
                 <span className="text-[10px] font-medium text-[#635b6e] block mt-0.5">
-                  {prevVal} + {stockInNum} − {stockOutNum} Kg
+                  {calculatedIdle < 0
+                    ? `Stock In ${cumulativeMonthIn} + Idle (${calculatedIdle}) Kg`
+                    : `Stock In ${cumulativeMonthIn} + Idle ${calculatedIdle} Kg`}
                 </span>
                 {isDeficit && (
                   <span className="text-[10px] font-bold text-red-600 block mt-0.5">

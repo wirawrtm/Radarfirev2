@@ -8,6 +8,8 @@ import {
 import { getResolvedPic } from "../../utils/hierarchy";
 
 import {
+  computeCellEndingStock,
+  FISCAL_MONTH_COLS,
   sanitizeWeeksMap,
   WEEK_KEYS,
   type FiscalMonthKey,
@@ -79,15 +81,11 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
   };
 
   const resolvedFilterIdx = resolveMonthIdxFromFilter(filterBelowMonth);
-  const currentMonthIdx =
-    resolvedFilterIdx !== -1 ? resolvedFilterIdx : new Date().getMonth();
   const displayMonthKey = (
     resolvedFilterIdx !== -1
       ? MONTH_KEYS[resolvedFilterIdx]
       : activeInputMonthKey || MONTH_KEYS[new Date().getMonth()]
   ) as FiscalMonthKey;
-  const prevMonthIdx = currentMonthIdx === 0 ? 11 : currentMonthIdx - 1;
-  const prevMonthKey = MONTH_KEYS[prevMonthIdx];
 
   return (
     <div className="-mx-5 bg-white overflow-hidden rounded-[48px] pt-6 px-5 pb-6 mb-8 shadow-[0_4px_44px_rgba(24,26,44,0.15)] border border-[#edecff] font-sans mt-8 relative">
@@ -128,12 +126,21 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
           </div>
         ) : (
           items.map((item, index) => {
-            const prevVal =
-              item[prevMonthKey] !== undefined
-                ? safeParseFloat(item[prevMonthKey])
-                : 0;
+            const curFiscalIdx = FISCAL_MONTH_COLS.findIndex((c) => c.key === displayMonthKey);
+            let prevActiveKey =
+              curFiscalIdx > 0 ? FISCAL_MONTH_COLS[curFiscalIdx - 1].key : "AWAL";
+            let prevVal = 0;
+            for (let i = curFiscalIdx - 1; i >= 0; i--) {
+              const mk = FISCAL_MONTH_COLS[i].key;
+              if (item[`has_${mk}`]) {
+                prevActiveKey = mk;
+                prevVal = safeParseFloat(item[mk]);
+                break;
+              }
+            }
             const kioskInfo = kiosks.find(
               (k) =>
+                (item.partner_id && (k.doc_id === item.partner_id || k.id === item.partner_id)) ||
                 cleanForMatch(k.name) === cleanForMatch(item.kiosk || subtitle),
             );
             const picName = getResolvedPic(
@@ -143,7 +150,8 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
               item.lot,
               item.pic,
             );
-            const stockNum = safeParseFloat(item.stock);
+            const isDeletedLocal = String(item.condition || "").toLowerCase() === "habis";
+            const stockNum = isDeletedLocal ? 0 : safeParseFloat(item.stock);
 
             return (
               <div
@@ -168,7 +176,7 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
                       </div>
                     </div>
                     <p className="text-[10px] text-[#8E94B7] mt-0.5 font-medium">
-                      Bulan lalu ({prevMonthKey.toUpperCase()}):{" "}
+                      Stok sebelum ({String(prevActiveKey).toUpperCase()}):{" "}
                       <span className="text-slate-700 font-semibold">
                         {prevVal} Kg
                       </span>
@@ -228,10 +236,24 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
                 {(() => {
                   const weeksMap = sanitizeWeeksMap(item[`weeks_${displayMonthKey}`]);
                   if (!weeksMap) return null;
+                  const curFiscalIdx = FISCAL_MONTH_COLS.findIndex((c) => c.key === displayMonthKey);
+                  let monthOpening = prevVal;
+                  for (let i = curFiscalIdx - 1; i >= 0; i--) {
+                    const mk = FISCAL_MONTH_COLS[i].key;
+                    if (item[`has_${mk}`]) {
+                      monthOpening = safeParseFloat(item[mk]);
+                      break;
+                    }
+                  }
+                  let runningWeekStock = monthOpening;
                   return (
                     <div className="grid grid-cols-4 gap-1.5 pt-2 border-t border-[#edecff]/80">
                       {WEEK_KEYS.map((wk) => {
                         const wc = weeksMap[wk];
+                        if (wc) {
+                          runningWeekStock = computeCellEndingStock(wc, runningWeekStock, { isWeekly: true });
+                        }
+                        const wkRealStock = wc ? runningWeekStock : 0;
                         const isTargetWk = activeInputWeekKey === wk && displayMonthKey === activeInputMonthKey;
                         return (
                           <div
@@ -248,13 +270,25 @@ export const DetailItemSection: React.FC<DetailItemSectionProps> = ({
                               <span className={wc ? "text-emerald-700" : "text-[#8E94B7]"}>
                                 {wk.toUpperCase()}
                               </span>
+                              {wc && wc.in > 0 && (
+                                <span className="text-blue-700">+{wc.in}</span>
+                              )}
                               {wc && wc.pog > 0 && (
                                 <span className="text-primary">-{wc.pog}</span>
                               )}
                             </div>
                             <p className="text-[10px] font-extrabold text-[#181a2c] leading-tight mt-0.5">
-                              {wc ? `${wc.idle} Kg` : "—"}
+                              {wc ? `${wkRealStock} Kg` : "—"}
                             </p>
+                            {wc && wc.idle !== 0 && (
+                              <span
+                                className={`block text-[8px] font-semibold leading-none mt-0.5 ${
+                                  wc.idle < 0 ? "text-rose-600" : "text-amber-700"
+                                }`}
+                              >
+                                Idl: {wc.idle}
+                              </span>
+                            )}
                           </div>
                         );
                       })}

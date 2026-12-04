@@ -51,7 +51,7 @@ export const PartnerEditModal: React.FC<PartnerEditModalProps> = ({
   }, [allCategories]);
 
   const groupsToDisplay = useMemo(() => {
-    const list = new Set(["Field Corn", "Vegetables", "Advanta"]);
+    const list = new Set(["Field Corn", "Fresh Corn", "Vegetables"]);
     if (allGroups && Array.isArray(allGroups)) {
       allGroups.forEach((g) => {
         const trimmed = String(g || "").trim();
@@ -78,7 +78,7 @@ export const PartnerEditModal: React.FC<PartnerEditModalProps> = ({
 
   useEffect(() => {
     const userProv = String(userData?.province || userData?.area || "").trim();
-    const userGroup = String(userData?.group || "").trim() || "Advanta";
+    const userGroup = String(userData?.group || "").trim() || "Field Corn";
 
     if (item) {
       const rawPic = String(item.pic || "").trim();
@@ -110,7 +110,7 @@ export const PartnerEditModal: React.FC<PartnerEditModalProps> = ({
       name: partnerName.trim(),
       category: category.trim(),
       province: province.trim() || item?.province || item?.area || "",
-      group: group.trim() || item?.group || "Advanta",
+      group: group.trim() || item?.group || "Field Corn",
       originalName: isAdd ? "" : item?.name || "",
       originalPic: isAdd ? "" : item?.pic || "",
       originalProvince: isAdd ? "" : item?.province || item?.area || "",

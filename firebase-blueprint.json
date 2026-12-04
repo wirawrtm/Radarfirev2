@@ -153,7 +153,7 @@
     },
     "OpnameLog": {
       "title": "OpnameLog",
-      "description": "Monthly fiscal-year opname ledger (Apr-Mar) storing {in, idle, pog, updated_by, weeks?} per month, where updated_by is strictly 'admin' or 'sales' and optional weeks stores up to 4 weekly cells (w1..w4).",
+      "description": "Monthly fiscal-year opname ledger (Apr-Mar) storing {in, idle, pog, updated_by, weeks?} per month, where idle tracks carryover minus POG (can be negative when sales exceed carryover), updated_by is strictly 'admin' or 'sales', and optional weeks stores up to 4 weekly cells (w1..w4).",
       "type": "object",
       "properties": {
         "doc_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },

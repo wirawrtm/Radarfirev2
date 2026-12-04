@@ -174,10 +174,18 @@ export const PogKpiCard: React.FC<PogKpiCardProps> = ({
               </span>
             </div>
             <div className="flex-1 min-w-0 py-1.5 px-0.5 flex flex-col items-center justify-center text-center hover:bg-white/5 transition-colors rounded-[12px]">
-              <span className="text-[8px] font-bold uppercase tracking-wider text-amber-200 mb-0.5 truncate w-full">
+              <span
+                className={`text-[8px] font-bold uppercase tracking-wider mb-0.5 truncate w-full ${
+                  (currentTotal.idleStock || 0) < 0 ? "text-rose-200" : "text-amber-200"
+                }`}
+              >
                 Idle Stock
               </span>
-              <span className="font-extrabold text-xs truncate w-full text-amber-100">
+              <span
+                className={`font-extrabold text-xs truncate w-full ${
+                  (currentTotal.idleStock || 0) < 0 ? "text-rose-100" : "text-amber-100"
+                }`}
+              >
                 {
                   formatOverviewVal(currentTotal.idleStock, overviewUseMt)
                     .valueStr

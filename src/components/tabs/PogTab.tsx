@@ -249,12 +249,22 @@ export default function PogTab({
             >
               <span
                 className={`text-[8px] font-bold uppercase tracking-wider mb-0.5 truncate w-full ${
-                  isZeroPogActivity ? "text-white/80" : "text-amber-200"
+                  isZeroPogActivity
+                    ? "text-white/80"
+                    : (row.idleStock || 0) < 0
+                      ? "text-rose-200"
+                      : "text-amber-200"
                 }`}
               >
                 idle stock
               </span>
-              <span className="font-semibold text-[10.5px] truncate w-full text-white">
+              <span
+                className={`font-semibold text-[10.5px] truncate w-full ${
+                  !isZeroPogActivity && (row.idleStock || 0) < 0
+                    ? "text-rose-100 font-bold"
+                    : "text-white"
+                }`}
+              >
                 {formatOverviewVal(row.idleStock, overviewUseMt).valueStr}
               </span>
             </div>
@@ -466,14 +476,22 @@ export default function PogTab({
               >
                 <span
                   className={`text-[7.5px] font-bold uppercase truncate w-full tracking-wider mb-0.5 ${
-                    isChildZeroTeam ? "text-red-800/70" : "text-amber-800"
+                    isChildZeroTeam
+                      ? "text-red-800/70"
+                      : (child.idleStock || 0) < 0
+                        ? "text-rose-700"
+                        : "text-amber-800"
                   }`}
                 >
                   idle stock
                 </span>
                 <span
                   className={`font-black text-[10px] truncate w-full ${
-                    isChildZeroTeam ? "text-red-800" : "text-amber-700"
+                    isChildZeroTeam
+                      ? "text-red-800"
+                      : (child.idleStock || 0) < 0
+                        ? "text-rose-600"
+                        : "text-amber-700"
                   }`}
                 >
                   {formatOverviewVal(child.idleStock, overviewUseMt).valueStr}
@@ -706,10 +724,18 @@ export default function PogTab({
                           </span>
                         </div>
                         <div className="flex-1 min-w-0 p-2 flex flex-col items-center justify-center text-center hover:bg-white/10 transition-colors">
-                          <span className="text-[8px] font-bold uppercase tracking-wider text-amber-200 mb-0.5 truncate w-full">
+                          <span
+                            className={`text-[8px] font-bold uppercase tracking-wider mb-0.5 truncate w-full ${
+                              (row.idleStock || 0) < 0 ? "text-rose-200" : "text-amber-200"
+                            }`}
+                          >
                             idle stock
                           </span>
-                          <span className="font-semibold text-[10.5px] truncate w-full text-amber-100">
+                          <span
+                            className={`font-semibold text-[10.5px] truncate w-full ${
+                              (row.idleStock || 0) < 0 ? "text-rose-100 font-bold" : "text-amber-100"
+                            }`}
+                          >
                             {
                               formatOverviewVal(row.idleStock, overviewUseMt)
                                 .valueStr
@@ -923,7 +949,9 @@ export default function PogTab({
                                             className={`text-[7.5px] font-bold uppercase truncate w-full tracking-wider mb-0.5 ${
                                               isChildZeroTeam
                                                 ? "text-red-800/70"
-                                                : "text-amber-800"
+                                                : (child.idleStock || 0) < 0
+                                                  ? "text-rose-700"
+                                                  : "text-amber-800"
                                             }`}
                                           >
                                             idle stock
@@ -932,7 +960,9 @@ export default function PogTab({
                                             className={`font-black text-[10px] truncate w-full ${
                                               isChildZeroTeam
                                                 ? "text-red-800"
-                                                : "text-amber-700"
+                                                : (child.idleStock || 0) < 0
+                                                  ? "text-rose-600"
+                                                  : "text-amber-700"
                                             }`}
                                           >
                                             {

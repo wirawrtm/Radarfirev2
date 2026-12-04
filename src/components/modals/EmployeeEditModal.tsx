@@ -105,9 +105,11 @@ export const EmployeeEditModal: React.FC<EmployeeEditModalProps> = ({
       const empDiv =
         empDivRaw === "all"
           ? "All"
-          : empDivRaw.includes("veg")
-            ? "Vegetables"
-            : "Field Corn";
+          : empDivRaw.includes("fresh")
+            ? "Fresh Corn"
+            : empDivRaw.includes("veg")
+              ? "Vegetables"
+              : "Field Corn";
       if (group !== "All" && empDiv !== "All" && empDiv !== group) return false;
       const r = getPositionRank(emp.position);
       return r < targetRank;

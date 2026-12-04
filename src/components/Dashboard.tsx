@@ -55,11 +55,13 @@ import type { OverviewDimension } from "./tabs/OverviewTab";
 import { useFirebase } from "../contexts/FirebaseContext";
 import {
   buildNormalizedCollections,
+  computeCellEndingStock,
   formatWeekRangeShort,
   getTodayIsoLocal,
   getWeekRangeDayCount,
   getWeekRangesForMonth,
   hydrateDashboardFromNormalized,
+  recalculateWeeksIdle,
   resolveMonthAndWeekFromDate,
   rollupMonthCellFromWeeks,
   sanitizeWeeksMap,
@@ -537,17 +539,16 @@ const Dashboard = ({
   }, [employees]);
 
   const availableGroups = useMemo(() => {
-    const list = new Set<string>();
+    const list = new Set<string>(["Field Corn", "Fresh Corn", "Vegetables"]);
     employees.forEach((emp) => {
       const g = String(emp.group || "").trim();
-      if (g && g !== "-") {
+      if (g && g !== "-" && g.toLowerCase() !== "advanta") {
         list.add(g);
       }
     });
-    if (userData?.group) {
+    if (userData?.group && String(userData.group).trim().toLowerCase() !== "advanta") {
       list.add(String(userData.group).trim());
     }
-    ["Advanta"].forEach((g) => list.add(g));
     return Array.from(list).sort();
   }, [employees, userData]);
 
@@ -557,7 +558,6 @@ const Dashboard = ({
   const [grandTotalViewBy, setGrandTotalViewBy] = useState<"hybrid" | "area">("hybrid");
   const [isSummaryFilterOpen, setIsSummaryFilterOpen] = useState(true);
   const [isOverviewFilterOpen, setIsOverviewFilterOpen] = useState(false);
-  const enrichedSummaryDataRef = useRef<any[]>([]);
 
   // Access Rules
   const [isSavingAccess, setIsSavingAccess] = useState(false);
@@ -1510,38 +1510,47 @@ const Dashboard = ({
       ];
       const currentMonthIdx = new Date().getMonth();
       const currentMonthKey = monthsKeys[currentMonthIdx];
-      const prevMonthIdx = currentMonthIdx === 0 ? 11 : currentMonthIdx - 1;
-      const prevMonthKey = monthsKeys[prevMonthIdx];
+      const currFiscalIdx = FISCAL_MONTH_COLS.indexOf(currentMonthKey as FiscalMonthKey);
 
       const enrichedData = Object.values(groupedMap)
         .filter((d) => String(d.condition).trim().toLowerCase() !== "habis") // Filter: Sembunyikan yang habis
         .map((d, index) => {
-          const currVal =
-            d[currentMonthKey] !== undefined
-              ? safeParseFloat(d[currentMonthKey])
+          let prevVal = 0;
+          let hasPriorMonth = false;
+          for (let i = currFiscalIdx - 1; i >= 0; i--) {
+            const mk = FISCAL_MONTH_COLS[i];
+            if (d["has_" + mk]) {
+              prevVal = safeParseFloat(d[mk]);
+              hasPriorMonth = true;
+              break;
+            }
+          }
+          const hasCurrMonth = Boolean(d["has_" + currentMonthKey]);
+          const currVal = hasCurrMonth
+            ? safeParseFloat(d[currentMonthKey])
+            : hasPriorMonth
+              ? prevVal
               : safeParseFloat(d.stock);
-          const prevVal =
-            d[prevMonthKey] !== undefined ? safeParseFloat(d[prevMonthKey]) : 0;
 
           let finalCondition = d.condition || "tetap";
           if (prevVal > 0) {
             if (currVal > prevVal) finalCondition = "bertambah";
             else if (currVal < prevVal) finalCondition = "berkurang";
             else finalCondition = "tetap";
+          } else if (currVal > 0) {
+            finalCondition =
+              d.condition === "new" || d.condition === "baru" || d.isNew
+                ? "new"
+                : hasCurrMonth
+                  ? "bertambah"
+                  : "tetap";
           } else {
-            if (currVal > 0) {
-              finalCondition =
-                d.condition === "new" || d.condition === "baru" || d.isNew
-                  ? "new"
-                  : "bertambah";
-            } else {
-              finalCondition = "tetap";
-            }
+            finalCondition = "tetap";
           }
 
           return {
             ...d,
-            stock: currVal, // Use current month's stock instead of the shipping stock!
+            stock: currVal, // Use current month's stock (or latest carryover balance)
             id: d.id || `db_${index}_${d.lot}`, // Fallback ID jika tidak ada
             originalStock: d.stock,
             originalUser: d.user || "",
@@ -1550,17 +1559,25 @@ const Dashboard = ({
           };
         });
 
-      const savedDrafts = loadHomeUnsavedDrafts();
+      const savedDrafts = loadHomeUnsavedDrafts().filter(
+        (d) =>
+          d &&
+          (d.isNew ||
+            d.isEdited ||
+            String(d.condition || "").trim().toLowerCase() === "habis"),
+      );
       let finalWorking = enrichedData;
       if (savedDrafts.length > 0) {
         const draftByKey = new Map<string, any>();
         savedDrafts.forEach((d) => {
-          const dk = `${cleanForMatch(d.kiosk)}_${cleanForMatch(d.lot)}_${cleanForMatch(d.hybrid)}`;
+          const pKey = d.partner_id ? String(d.partner_id) : cleanForMatch(d.kiosk);
+          const dk = `${pKey}_${cleanForMatch(d.lot)}`;
           draftByKey.set(dk, d);
         });
         const mergedKeys = new Set<string>();
         finalWorking = enrichedData.map((row) => {
-          const rk = `${cleanForMatch(row.kiosk)}_${cleanForMatch(row.lot)}_${cleanForMatch(row.hybrid)}`;
+          const pKey = row.partner_id ? String(row.partner_id) : cleanForMatch(row.kiosk);
+          const rk = `${pKey}_${cleanForMatch(row.lot)}`;
           const draft = draftByKey.get(rk);
           if (draft) {
             mergedKeys.add(rk);
@@ -1569,7 +1586,8 @@ const Dashboard = ({
           return row;
         });
         savedDrafts.forEach((d) => {
-          const dk = `${cleanForMatch(d.kiosk)}_${cleanForMatch(d.lot)}_${cleanForMatch(d.hybrid)}`;
+          const pKey = d.partner_id ? String(d.partner_id) : cleanForMatch(d.kiosk);
+          const dk = `${pKey}_${cleanForMatch(d.lot)}`;
           if (!mergedKeys.has(dk)) {
             finalWorking = [d, ...finalWorking];
           }
@@ -1932,26 +1950,31 @@ const Dashboard = ({
       cleanAging = manualDrDate ? calculateAgingInMonths(manualDrDate) : "-";
     }
 
-    const existingItemIndex = workingData.findIndex(
-      (item) =>
-        cleanForMatch(item.kiosk) === cleanForMatch(selectedKiosk) &&
-        cleanForMatch(item.lot) === cleanForMatch(cleanLot) &&
-        cleanForMatch(item.hybrid) === cleanForMatch(cleanHybrid),
-    );
+    const rawTargetKiosk = String(selectedKiosk || "").trim().toLowerCase();
+    const cleanTargetKiosk = cleanForMatch(selectedKiosk);
+    const matchedKioskObj =
+      myKiosks.find((k) => String(k.name || "").trim().toLowerCase() === rawTargetKiosk) ||
+      myKiosks.find((k) => cleanForMatch(k.name) === cleanTargetKiosk) ||
+      kiosks.find((k) => String(k.name || "").trim().toLowerCase() === rawTargetKiosk) ||
+      kiosks.find((k) => cleanForMatch(k.name) === cleanTargetKiosk);
+    const selectedPartnerId = matchedKioskObj?.doc_id || matchedKioskObj?.id || null;
+
+    const existingItemIndex = workingData.findIndex((item) => {
+      const samePartner =
+        selectedPartnerId && item.partner_id
+          ? String(item.partner_id) === String(selectedPartnerId)
+          : cleanForMatch(item.kiosk) === cleanTargetKiosk;
+      return (
+        samePartner &&
+        cleanForMatch(item.lot) === cleanForMatch(cleanLot)
+      );
+    });
 
     const targetMonthKey = effectiveInputMonthKey;
     const targetWeekKey = effectiveInputWeekKey;
     const visitDateStr = selectedVisitDate || getTodayIsoLocal();
 
-    const getPriorBalanceForWeek = (item: any): number => {
-      const weeksMap = sanitizeWeeksMap(item?.[`weeks_${targetMonthKey}`]);
-      const curWkIdx = WEEK_KEYS.indexOf(targetWeekKey);
-      if (weeksMap && curWkIdx > 0) {
-        for (let i = curWkIdx - 1; i >= 0; i--) {
-          const wk = WEEK_KEYS[i];
-          if (weeksMap[wk]) return safeParseFloat(weeksMap[wk]!.idle);
-        }
-      }
+    const getMonthOpeningStock = (item: any): number => {
       const curFiscalIdx = FISCAL_MONTH_COLS.indexOf(targetMonthKey as any);
       for (let i = curFiscalIdx - 1; i >= 0; i--) {
         const mk = FISCAL_MONTH_COLS[i];
@@ -1959,10 +1982,52 @@ const Dashboard = ({
           return safeParseFloat(item[mk]);
         }
       }
-      const calIdx = MONTH_KEYS.indexOf(targetMonthKey);
-      const prevCalIdx = calIdx <= 0 ? 11 : calIdx - 1;
-      const prevCalKey = MONTH_KEYS[prevCalIdx];
-      return item?.[prevCalKey] !== undefined ? safeParseFloat(item[prevCalKey]) : 0;
+      return 0;
+    };
+
+    const getPriorWeekSummary = (
+      item: any,
+    ): { monthOpening: number; prevWeekStock: number; priorWeeksPog: number; legacyW1?: WeeklyOpnameCell } => {
+      const monthOpening = getMonthOpeningStock(item);
+      const parsedWeeks = sanitizeWeeksMap(item?.[`weeks_${targetMonthKey}`]);
+      const legacyIn = safeParseFloat(item?.[`in_${targetMonthKey}`]);
+      const legacyPog = safeParseFloat(item?.[`pog_${targetMonthKey}`]);
+      const hasLegacyMonthlyOnly = Boolean(
+        !parsedWeeks &&
+          item?.[`has_${targetMonthKey}`] &&
+          item?.[`upd_${targetMonthKey}`] === "sales" &&
+          (legacyIn > 0 || legacyPog > 0) &&
+          targetWeekKey !== "w1",
+      );
+      const legacyW1: WeeklyOpnameCell | undefined = hasLegacyMonthlyOnly
+        ? {
+            in: legacyIn,
+            idle: Number((monthOpening - legacyPog).toFixed(4)),
+            pog: legacyPog,
+            visit_date: visitDateStr,
+            updated_by: "sales",
+          }
+        : undefined;
+      const weeksMap = parsedWeeks || (legacyW1 ? { w1: legacyW1 } : undefined);
+      const curWkIdx = WEEK_KEYS.indexOf(targetWeekKey);
+      let running = monthOpening;
+      let priorWeeksPog = 0;
+      if (weeksMap && curWkIdx > 0) {
+        for (let i = 0; i < curWkIdx; i++) {
+          const wk = WEEK_KEYS[i];
+          const wc = weeksMap[wk];
+          if (wc) {
+            running = computeCellEndingStock(wc, running, { isWeekly: true });
+            priorWeeksPog += safeParseFloat(wc.pog);
+          }
+        }
+      }
+      return {
+        monthOpening,
+        prevWeekStock: running,
+        priorWeeksPog: Number(priorWeeksPog.toFixed(4)),
+        legacyW1,
+      };
     };
 
     if (existingItemIndex !== -1) {
@@ -1970,7 +2035,8 @@ const Dashboard = ({
         prev.map((item, index) => {
           if (index === existingItemIndex) {
             const nQty = Math.max(0, safeParseFloat(qty));
-            const prevVal = getPriorBalanceForWeek(item);
+            const { monthOpening, prevWeekStock: prevVal, priorWeeksPog, legacyW1 } =
+              getPriorWeekSummary(item);
 
             let cond = "tetap";
             if (prevVal === 0) {
@@ -1981,37 +2047,48 @@ const Dashboard = ({
               else cond = "tetap";
             }
 
+            const inKg = nQty > prevVal ? Number((nQty - prevVal).toFixed(4)) : 0;
+            const pogKg = nQty < prevVal ? Number((prevVal - nQty).toFixed(4)) : 0;
+            const carryoverBeforeWeek = Number((monthOpening - priorWeeksPog).toFixed(4));
+            const idleKg = Number((carryoverBeforeWeek - pogKg).toFixed(4));
+
             const existingWeeks = sanitizeWeeksMap(item[`weeks_${targetMonthKey}`]) || {};
             const weekCell: WeeklyOpnameCell = {
-              in: nQty > prevVal ? Number((nQty - prevVal).toFixed(4)) : 0,
-              idle: nQty,
-              pog: nQty < prevVal ? Number((prevVal - nQty).toFixed(4)) : 0,
+              in: inKg,
+              idle: idleKg,
+              pog: pogKg,
               visit_date: visitDateStr,
               updated_by: "sales",
             };
-            const mergedWeeks = sanitizeWeeksMap({
+            const baseWeeks = {
+              ...(legacyW1 && !existingWeeks.w1 ? { w1: legacyW1 } : {}),
               ...existingWeeks,
               [targetWeekKey]: weekCell,
-            });
+            };
+            const mergedWeeks =
+              recalculateWeeksIdle(baseWeeks, monthOpening) || sanitizeWeeksMap(baseWeeks);
             const rolled =
-              rollupMonthCellFromWeeks(mergedWeeks, "sales") || {
+              rollupMonthCellFromWeeks(mergedWeeks, "sales", monthOpening) || {
                 in: weekCell.in,
-                idle: nQty,
+                idle: idleKg,
                 pog: weekCell.pog,
                 updated_by: "sales" as const,
                 weeks: { [targetWeekKey]: weekCell },
               };
+            const monthEndingStock = computeCellEndingStock(rolled, monthOpening);
 
             return {
               ...item,
-              stock: rolled.idle,
+              partner_id: item.partner_id || selectedPartnerId,
+              stock: monthEndingStock,
               condition: cond,
               isEdited: true,
               user: userData.name,
               timestamp: getCurrentTimestamp(),
-              [targetMonthKey]: rolled.idle,
+              [targetMonthKey]: monthEndingStock,
               [`in_${targetMonthKey}`]: rolled.in,
               [`pog_${targetMonthKey}`]: rolled.pog,
+              [`idle_raw_${targetMonthKey}`]: rolled.idle,
               [`has_${targetMonthKey}`]: true,
               [`edited_${targetMonthKey}`]: true,
               [`upd_${targetMonthKey}`]: rolled.updated_by,
@@ -2024,43 +2101,116 @@ const Dashboard = ({
     } else {
       const resolvedCategory = getValidCategory(
         undefined,
-        undefined,
+        matchedKioskObj?.category,
         selectedKiosk,
         workingCategoryMap,
       );
       const initQty = Math.max(0, safeParseFloat(qty));
-      const initialWeekCell: WeeklyOpnameCell = {
-        in: initQty,
-        idle: initQty,
-        pog: 0,
-        visit_date: visitDateStr,
-        updated_by: "sales",
-      };
-      const newItem = {
-        id: "local_" + Date.now(),
-        lot: cleanLot,
-        hybrid: cleanHybrid,
-        crops: cleanCrops,
-        drDate: cleanDrDate,
-        stock: initQty,
-        aging: cleanAging,
-        expired: cleanExpired,
-        kiosk: selectedKiosk,
-        condition: "new", // BARU
-        isNew: true,
-        originalStock: initQty,
-        user: userData.name,
-        timestamp: getCurrentTimestamp(),
-        category: resolvedCategory,
-        [targetMonthKey]: initQty,
-        [`in_${targetMonthKey}`]: initQty,
-        [`pog_${targetMonthKey}`]: 0,
-        [`has_${targetMonthKey}`]: true,
-        [`edited_${targetMonthKey}`]: true,
-        [`upd_${targetMonthKey}`]: "sales",
-        [`weeks_${targetMonthKey}`]: { [targetWeekKey]: initialWeekCell },
-      };
-      setWorkingData((prev) => [newItem, ...prev]);
+      const archivedMatch = Array.isArray(rawWorkingData)
+        ? rawWorkingData.find((item) => {
+            const samePartner =
+              selectedPartnerId && item.partner_id
+                ? String(item.partner_id) === String(selectedPartnerId)
+                : cleanForMatch(item.kiosk) === cleanTargetKiosk;
+            return samePartner && cleanForMatch(item.lot) === cleanForMatch(cleanLot);
+          })
+        : null;
+
+      if (archivedMatch) {
+        const { monthOpening, prevWeekStock: prevVal, priorWeeksPog, legacyW1 } =
+          getPriorWeekSummary(archivedMatch);
+        const inKg = initQty > prevVal ? Number((initQty - prevVal).toFixed(4)) : 0;
+        const pogKg = initQty < prevVal ? Number((prevVal - initQty).toFixed(4)) : 0;
+        const carryoverBeforeWeek = Number((monthOpening - priorWeeksPog).toFixed(4));
+        const idleKg = Number((carryoverBeforeWeek - pogKg).toFixed(4));
+        const existingWeeks = sanitizeWeeksMap(archivedMatch[`weeks_${targetMonthKey}`]) || {};
+        const weekCell: WeeklyOpnameCell = {
+          in: inKg,
+          idle: idleKg,
+          pog: pogKg,
+          visit_date: visitDateStr,
+          updated_by: "sales",
+        };
+        const baseWeeks = {
+          ...(legacyW1 && !existingWeeks.w1 ? { w1: legacyW1 } : {}),
+          ...existingWeeks,
+          [targetWeekKey]: weekCell,
+        };
+        const mergedWeeks =
+          recalculateWeeksIdle(baseWeeks, monthOpening) || sanitizeWeeksMap(baseWeeks);
+        const rolled =
+          rollupMonthCellFromWeeks(mergedWeeks, "sales", monthOpening) || {
+            in: weekCell.in,
+            idle: idleKg,
+            pog: weekCell.pog,
+            updated_by: "sales" as const,
+            weeks: { [targetWeekKey]: weekCell },
+          };
+        const monthEndingStock = computeCellEndingStock(rolled, monthOpening);
+
+        const reactivatedItem = {
+          ...archivedMatch,
+          id: archivedMatch.id || "local_" + Date.now(),
+          partner_id: archivedMatch.partner_id || selectedPartnerId,
+          lot: cleanLot,
+          hybrid: archivedMatch.hybrid && archivedMatch.hybrid !== "Belum Terpetakan" ? archivedMatch.hybrid : cleanHybrid,
+          crops: archivedMatch.crops || cleanCrops,
+          drDate: archivedMatch.drDate || cleanDrDate,
+          expired: archivedMatch.expired || cleanExpired,
+          aging: archivedMatch.aging || cleanAging,
+          category: resolvedCategory,
+          stock: monthEndingStock,
+          condition: initQty > prevVal ? "bertambah" : initQty < prevVal ? "berkurang" : "tetap",
+          isNew: false,
+          isEdited: true,
+          user: userData.name,
+          timestamp: getCurrentTimestamp(),
+          [targetMonthKey]: monthEndingStock,
+          [`in_${targetMonthKey}`]: rolled.in,
+          [`pog_${targetMonthKey}`]: rolled.pog,
+          [`idle_raw_${targetMonthKey}`]: rolled.idle,
+          [`has_${targetMonthKey}`]: true,
+          [`edited_${targetMonthKey}`]: true,
+          [`upd_${targetMonthKey}`]: rolled.updated_by,
+          [`weeks_${targetMonthKey}`]: rolled.weeks,
+        };
+        setWorkingData((prev) => [reactivatedItem, ...prev]);
+      } else {
+        const initialWeekCell: WeeklyOpnameCell = {
+          in: initQty,
+          idle: 0,
+          pog: 0,
+          visit_date: visitDateStr,
+          updated_by: "sales",
+        };
+        const newItem = {
+          id: "local_" + Date.now(),
+          partner_id: selectedPartnerId,
+          lot: cleanLot,
+          hybrid: cleanHybrid,
+          crops: cleanCrops,
+          drDate: cleanDrDate,
+          stock: initQty,
+          aging: cleanAging,
+          expired: cleanExpired,
+          kiosk: selectedKiosk,
+          condition: "new", // BARU
+          isNew: true,
+          originalStock: initQty,
+          user: userData.name,
+          timestamp: getCurrentTimestamp(),
+          category: resolvedCategory,
+          [targetMonthKey]: initQty,
+          [`in_${targetMonthKey}`]: initQty,
+          [`pog_${targetMonthKey}`]: 0,
+          [`idle_raw_${targetMonthKey}`]: 0,
+          [`has_${targetMonthKey}`]: true,
+          [`edited_${targetMonthKey}`]: true,
+          [`upd_${targetMonthKey}`]: "sales",
+          [`weeks_${targetMonthKey}`]: { [targetWeekKey]: initialWeekCell },
+        };
+        setWorkingData((prev) => [newItem, ...prev]);
+      }
     }
 
     // Reset Form
@@ -2079,9 +2229,6 @@ const Dashboard = ({
     const targetMonthKey =
       ((updatedFields as any)?._targetMonthKey as FiscalMonthKey | undefined) ||
       effectiveInputMonthKey;
-    const calIdx = MONTH_KEYS.indexOf(targetMonthKey);
-    const prevMonthIdx = calIdx <= 0 ? 11 : calIdx - 1;
-    const prevMonthKey = MONTH_KEYS[prevMonthIdx];
 
     const cleanUpdatedFields: Record<string, any> = { ...(updatedFields || {}) };
     delete cleanUpdatedFields._targetMonthKey;
@@ -2091,8 +2238,7 @@ const Dashboard = ({
       prev.map((item) => {
         if (item.id === id) {
           const nQty = Math.max(0, safeParseFloat(newQty));
-          let prevVal =
-            item[prevMonthKey] !== undefined ? safeParseFloat(item[prevMonthKey]) : 0;
+          let prevVal = 0;
           const curFiscalIdx = FISCAL_MONTH_COLS.indexOf(targetMonthKey as any);
           for (let i = curFiscalIdx - 1; i >= 0; i--) {
             const mk = FISCAL_MONTH_COLS[i];
@@ -2145,25 +2291,91 @@ const Dashboard = ({
   };
 
   const handleDeleteLocal = () => {
-    const id = deleteModal.item.id;
-    const isNew = deleteModal.item.isNew;
+    const targetItem = deleteModal.item;
+    if (!targetItem) return;
+    const id = targetItem.id;
+    const isNew = targetItem.isNew;
     if (!isNew) {
-      const monthsKeys = [
-        "jan",
-        "feb",
-        "mar",
-        "apr",
-        "mei",
-        "jun",
-        "jul",
-        "ags",
-        "sep",
-        "okt",
-        "nov",
-        "des",
-      ];
-      const currentMonthKey = monthsKeys[new Date().getMonth()];
-      // Jangan dihapus dari list, ubah saja condition-nya jadi 'habis'
+      const targetMonthKey = effectiveInputMonthKey;
+      const targetWeekKey = effectiveInputWeekKey;
+      const visitDateStr = selectedVisitDate || getTodayIsoLocal();
+      const curFiscalIdx = FISCAL_MONTH_COLS.indexOf(targetMonthKey as any);
+      let monthOpening = 0;
+      for (let i = curFiscalIdx - 1; i >= 0; i--) {
+        const mk = FISCAL_MONTH_COLS[i];
+        if (targetItem[`has_${mk}`]) {
+          monthOpening = safeParseFloat(targetItem[mk]);
+          break;
+        }
+      }
+
+      const curWkIdx = WEEK_KEYS.indexOf(targetWeekKey);
+      const parsedWeeks = sanitizeWeeksMap(targetItem[`weeks_${targetMonthKey}`]);
+      const legacyIn = safeParseFloat(targetItem[`in_${targetMonthKey}`]);
+      const legacyPog = safeParseFloat(targetItem[`pog_${targetMonthKey}`]);
+      const hasLegacyMonthlyOnly = Boolean(
+        !parsedWeeks &&
+          targetItem[`has_${targetMonthKey}`] &&
+          targetItem[`upd_${targetMonthKey}`] === "sales" &&
+          (legacyIn > 0 || legacyPog > 0) &&
+          curWkIdx > 0,
+      );
+      const existingWeeks =
+        parsedWeeks ||
+        (hasLegacyMonthlyOnly
+          ? {
+              w1: {
+                in: legacyIn,
+                idle: Number((monthOpening - legacyPog).toFixed(4)),
+                pog: legacyPog,
+                visit_date: visitDateStr,
+                updated_by: "sales" as const,
+              },
+            }
+          : {});
+      const priorWeeks: Partial<Record<WeekKey, WeeklyOpnameCell>> = {};
+      let priorIn = 0;
+      let priorPog = 0;
+      WEEK_KEYS.forEach((wk, idx) => {
+        if (idx < curWkIdx && existingWeeks[wk]) {
+          priorWeeks[wk] = existingWeeks[wk];
+          priorIn += existingWeeks[wk]!.in;
+          priorPog += existingWeeks[wk]!.pog;
+        }
+      });
+
+      const remainingToClear = Math.max(0, Number((monthOpening + priorIn - priorPog).toFixed(4)));
+      const nextWeeks =
+        recalculateWeeksIdle(
+          {
+            ...priorWeeks,
+            [targetWeekKey]: {
+              in: 0,
+              idle: 0,
+              pog: remainingToClear,
+              visit_date: visitDateStr,
+              updated_by: "sales",
+            },
+          },
+          monthOpening,
+        ) || {
+          ...priorWeeks,
+          [targetWeekKey]: {
+            in: 0,
+            idle: 0,
+            pog: remainingToClear,
+            visit_date: visitDateStr,
+            updated_by: "sales" as const,
+          },
+        };
+      const rolled = rollupMonthCellFromWeeks(nextWeeks, "sales", monthOpening) || {
+        in: priorIn,
+        idle: Number((monthOpening - (priorPog + remainingToClear)).toFixed(4)),
+        pog: Number((priorPog + remainingToClear).toFixed(4)),
+        updated_by: "sales" as const,
+        weeks: nextWeeks,
+      };
+
       setWorkingData((prev) =>
         prev.map((i) =>
           i.id === id
@@ -2171,9 +2383,17 @@ const Dashboard = ({
                 ...i,
                 stock: 0,
                 condition: "habis",
+                isEdited: true,
                 user: userData.name,
                 timestamp: getCurrentTimestamp(),
-                [currentMonthKey]: 0,
+                [targetMonthKey]: 0,
+                [`in_${targetMonthKey}`]: rolled.in,
+                [`pog_${targetMonthKey}`]: rolled.pog,
+                [`idle_raw_${targetMonthKey}`]: rolled.idle,
+                [`has_${targetMonthKey}`]: true,
+                [`edited_${targetMonthKey}`]: true,
+                [`upd_${targetMonthKey}`]: "sales",
+                [`weeks_${targetMonthKey}`]: rolled.weeks,
               }
             : i,
         ),
@@ -2189,49 +2409,76 @@ const Dashboard = ({
       (i) =>
         i.isNew ||
         i.isEdited ||
-        i.condition !== "tetap" ||
-        String(i.user || "")
-          .trim()
-          .toLowerCase() !==
-          String(i.originalUser || "")
-            .trim()
-            .toLowerCase(),
+        String(i.condition || "").trim().toLowerCase() === "habis",
     ) || deletedItems.length > 0;
 
   const handleUploadActivity = async () => {
-    const currentKioskItems = workingData.filter(
-      (item) =>
-        cleanForMatch(item.kiosk) === cleanForMatch(selectedKiosk) ||
-        matchNames(item.kiosk, selectedKiosk),
-    );
+    const rawTargetKiosk = String(selectedKiosk || "").trim().toLowerCase();
+    const cleanTargetKiosk = cleanForMatch(selectedKiosk);
+    const matchedKioskObj =
+      myKiosks.find((k) => String(k.name || "").trim().toLowerCase() === rawTargetKiosk) ||
+      myKiosks.find((k) => cleanForMatch(k.name) === cleanTargetKiosk) ||
+      kiosks.find((k) => String(k.name || "").trim().toLowerCase() === rawTargetKiosk) ||
+      kiosks.find((k) => cleanForMatch(k.name) === cleanTargetKiosk);
+    const selectedPartnerId = matchedKioskObj?.doc_id || matchedKioskObj?.id || "";
+
+    const currentKioskItems = workingData.filter((item) => {
+      if (selectedPartnerId && item.partner_id) {
+        return String(item.partner_id) === String(selectedPartnerId);
+      }
+      return (
+        cleanForMatch(item.kiosk) === cleanTargetKiosk ||
+        matchNames(item.kiosk, selectedKiosk)
+      );
+    });
     if (currentKioskItems.length === 0) return;
+
+    const dirtyKioskItems = currentKioskItems.filter(
+      (i) =>
+        i.isNew ||
+        i.isEdited ||
+        String(i.condition || "").trim().toLowerCase() === "habis",
+    );
+    if (dirtyKioskItems.length === 0) return;
+    const itemsToSync = dirtyKioskItems;
 
     const finalizeQueuedOffline = (reason?: string) => {
       enqueueOfflineActivity({
         kioskName: selectedKiosk,
         checkerName: userData.name,
-        items: currentKioskItems,
+        items: itemsToSync,
         lastError: reason,
       });
       applyLocalActivityPatch({
         kioskName: selectedKiosk,
         checkerName: userData.name,
-        items: currentKioskItems,
+        items: itemsToSync,
       });
       clearHomeUnsavedDraftsForKiosk(selectedKiosk);
       setWorkingData((prev) =>
-        prev.map((row) =>
-          cleanForMatch(row.kiosk) === cleanForMatch(selectedKiosk) ||
-          matchNames(row.kiosk, selectedKiosk)
-            ? {
-                ...row,
-                isNew: false,
-                isEdited: false,
-                condition: "tetap",
-                originalUser: row.user,
-              }
-            : row,
-        ),
+        prev
+          .filter((row) => {
+            const isTarget =
+              selectedPartnerId && row.partner_id
+                ? String(row.partner_id) === String(selectedPartnerId)
+                : cleanForMatch(row.kiosk) === cleanTargetKiosk ||
+                  matchNames(row.kiosk, selectedKiosk);
+            return !(isTarget && String(row.condition || "").trim().toLowerCase() === "habis");
+          })
+          .map((row) =>
+            (selectedPartnerId && row.partner_id
+              ? String(row.partner_id) === String(selectedPartnerId)
+              : cleanForMatch(row.kiosk) === cleanTargetKiosk ||
+                matchNames(row.kiosk, selectedKiosk))
+              ? {
+                  ...row,
+                  isNew: false,
+                  isEdited: false,
+                  condition: "tetap",
+                  originalUser: row.user,
+                }
+              : row,
+          ),
       );
       setConsolidationSuccessMsg(
         "Susah Sinyal / Offline: Data opname tersimpan aman di antrean perangkat & otomatis terkirim saat sinyal kembali!",
@@ -2251,8 +2498,8 @@ const Dashboard = ({
         saveBatchActivityToFirestore(firebaseUser, {
           kioskName: selectedKiosk,
           checkerName: userData.name,
-          items: currentKioskItems,
-          currentDataset: normalizedSnapshot,
+          items: itemsToSync,
+          currentDataset: firestoreDataset || normalizedSnapshot,
         }),
         15000,
         "Sinyal lemah (timeout)",
@@ -2279,7 +2526,7 @@ const Dashboard = ({
     try {
       const res = await consolidateOpnameMonthFirestore(
         selectedConsolidateMonth,
-        normalizedSnapshot,
+        firestoreDataset || normalizedSnapshot,
       );
       await reloadFromFirestore();
       setConsolidationSuccessMsg(
@@ -2318,7 +2565,11 @@ const Dashboard = ({
   const handleUpdateInputMonth = async (rowNumber: number, targetMonthIdx: number) => {
     setUpdatingRowMonthId(rowNumber);
     try {
-      await moveOpnameLogMonthFirestore(rowNumber, targetMonthIdx, normalizedSnapshot);
+      await moveOpnameLogMonthFirestore(
+        rowNumber,
+        targetMonthIdx,
+        firestoreDataset || normalizedSnapshot,
+      );
       await reloadFromFirestore();
       setConsolidationSuccessMsg("Bulan input berhasil dipindahkan di Firestore!");
       setTimeout(() => setConsolidationSuccessMsg(""), 5000);
@@ -2569,6 +2820,32 @@ const Dashboard = ({
     [myKiosks],
   );
 
+  const hasChangesForSelectedKiosk = useMemo(() => {
+    const rawTargetKiosk = String(selectedKiosk || "").trim().toLowerCase();
+    const cleanTargetKiosk = cleanForMatch(selectedKiosk);
+    if (!cleanTargetKiosk) return false;
+    const matchedKioskObj =
+      myKiosks.find((k) => String(k.name || "").trim().toLowerCase() === rawTargetKiosk) ||
+      myKiosks.find((k) => cleanForMatch(k.name) === cleanTargetKiosk) ||
+      kiosks.find((k) => String(k.name || "").trim().toLowerCase() === rawTargetKiosk) ||
+      kiosks.find((k) => cleanForMatch(k.name) === cleanTargetKiosk);
+    const selectedPartnerId = matchedKioskObj?.doc_id || matchedKioskObj?.id || "";
+
+    return workingData.some((item) => {
+      const matchesKiosk =
+        selectedPartnerId && item.partner_id
+          ? String(item.partner_id) === String(selectedPartnerId)
+          : cleanForMatch(item.kiosk) === cleanTargetKiosk ||
+            matchNames(item.kiosk, selectedKiosk);
+      if (!matchesKiosk) return false;
+      return (
+        Boolean(item.isNew) ||
+        Boolean(item.isEdited) ||
+        String(item.condition || "").trim().toLowerCase() === "habis"
+      );
+    });
+  }, [workingData, selectedKiosk, myKiosks, kiosks]);
+
   const isWorkingRowInScope = useCallback(
     (d: any): boolean => {
       if (isBusinessAnalyst) return true;
@@ -2630,6 +2907,7 @@ const Dashboard = ({
   const teamStats = useMemo(() => {
     const memberChannelsMap: Record<string, typeof myKiosks> = {};
     const kioskCategoryMap: Record<string, string> = {};
+    const kioskIdByCleanName: Record<string, string> = {};
     const empIdToNameMap: Record<string, string> = {};
 
     teamScope.emps.forEach((emp) => {
@@ -2644,9 +2922,14 @@ const Dashboard = ({
 
     myKiosks.forEach((k) => {
       const cleanKiosk = cleanForMatch(k.name);
-      kioskCategoryMap[cleanKiosk] = String(
-        k.category || "Uncategorized",
-      ).trim();
+      const cat = String(k.category || "Uncategorized").trim();
+      kioskCategoryMap[cleanKiosk] = cat;
+      if (k.doc_id) {
+        kioskCategoryMap[String(k.doc_id)] = cat;
+        if (cleanKiosk && !kioskIdByCleanName[cleanKiosk]) {
+          kioskIdByCleanName[cleanKiosk] = String(k.doc_id);
+        }
+      }
 
       let cleanPic =
         k.pic_employee_id && empIdToNameMap[String(k.pic_employee_id)]
@@ -2676,8 +2959,11 @@ const Dashboard = ({
     scopedRawWorkingData.forEach((d) => {
       if (d.kiosk && d.category) {
         const cleanK = cleanForMatch(d.kiosk);
-        if (cleanK) {
+        if (cleanK && !kioskCategoryMap[cleanK]) {
           kioskCategoryMap[cleanK] = String(d.category).trim();
+        }
+        if (d.partner_id && !kioskCategoryMap[String(d.partner_id)]) {
+          kioskCategoryMap[String(d.partner_id)] = String(d.category).trim();
         }
       }
     });
@@ -2712,6 +2998,9 @@ const Dashboard = ({
         .toLowerCase();
       if (updVal === "sales") {
         const cleanKiosk = cleanForMatch(item.kiosk);
+        const canonicalKioskKey = item.partner_id
+          ? String(item.partner_id)
+          : kioskIdByCleanName[cleanKiosk] || cleanKiosk;
         let finalUser =
           item.checker_id && empIdToNameMap[String(item.checker_id)]
             ? empIdToNameMap[String(item.checker_id)]
@@ -2728,7 +3017,7 @@ const Dashboard = ({
         if (!visitedKiosksByUser[finalUser]) {
           visitedKiosksByUser[finalUser] = new Set();
         }
-        visitedKiosksByUser[finalUser].add(cleanKiosk);
+        visitedKiosksByUser[finalUser].add(canonicalKioskKey);
       }
     });
 
@@ -2795,7 +3084,9 @@ const Dashboard = ({
       return { visited: 0, total: 0, percentage: 0 };
     }
     const percentage =
-      stat.total > 0 ? Math.round((stat.totalVisited / stat.total) * 100) : 0;
+      stat.total > 0
+        ? Math.min(100, Math.round((stat.totalVisited / stat.total) * 100))
+        : 0;
     return { visited: stat.totalVisited, total: stat.total, percentage };
   };
 
@@ -3030,12 +3321,13 @@ const Dashboard = ({
           const lastQty = lastKnownBefore;
           const sellIn = safeParseFloat(row["in_" + targetMonthCol]);
           const currentQty = safeParseFloat(row[targetMonthCol]);
-          const pog = lastQty + sellIn - currentQty;
-          const sellOut = pog > 0 ? pog : safeParseFloat(row["pog_" + targetMonthCol]);
+          const recordedPog = safeParseFloat(row["pog_" + targetMonthCol]);
+          const pog = recordedPog > 0 ? recordedPog : Math.max(0, lastQty + sellIn - currentQty);
+          const sellOut = pog;
           const idleStock =
-            currentQty > 0 && pog === 0 && (sellIn === 0 || currentQty === lastQty)
-              ? currentQty
-              : 0;
+            row["idle_raw_" + targetMonthCol] !== undefined
+              ? safeParseFloat(row["idle_raw_" + targetMonthCol])
+              : Number((lastQty - Math.max(0, sellOut)).toFixed(4));
           return { lastQty, sellIn, currentQty, pog, sellOut, idleStock };
         }
         if (hasBefore && lastKnownBefore > 0) {
@@ -3054,37 +3346,52 @@ const Dashboard = ({
       // Full Crop Year (Apr -> Mar)
       let anyFiscalCell = false;
       let totalIn = 0;
-      let prevActiveIdle: number | null = null;
-      let latestIdle = 0;
+      let totalPog = 0;
+      let runningBal = 0;
+      let initialCarryoverOpening = 0;
+      let prevActiveBalance: number | null = null;
+      let latestBalance = 0;
       let latestIn = 0;
       let latestPog = 0;
+      let latestIdleRaw: number | undefined = undefined;
 
       FISCAL_MONTH_COLS.forEach((m) => {
         if (row["has_" + m]) {
-          if (anyFiscalCell) {
-            prevActiveIdle = latestIdle;
+          const mIn = safeParseFloat(row["in_" + m]);
+          const mEnd = safeParseFloat(row[m]);
+          const mRecordedPog = safeParseFloat(row["pog_" + m]);
+          const mIdleRaw =
+            row["idle_raw_" + m] !== undefined ? safeParseFloat(row["idle_raw_" + m]) : undefined;
+          if (!anyFiscalCell && mIn === 0 && (mIdleRaw ?? mEnd) > 0) {
+            initialCarryoverOpening = Number((mIdleRaw ?? mEnd).toFixed(4));
           }
+          if (anyFiscalCell) {
+            prevActiveBalance = latestBalance;
+          }
+          const mOpening = anyFiscalCell ? runningBal : initialCarryoverOpening;
+          const mPog = mRecordedPog > 0 ? mRecordedPog : Math.max(0, mOpening + mIn - mEnd);
           anyFiscalCell = true;
-          latestIn = safeParseFloat(row["in_" + m]);
-          latestIdle = safeParseFloat(row[m]);
-          latestPog = safeParseFloat(row["pog_" + m]);
-          totalIn += latestIn;
+          latestIn = mIn;
+          latestBalance = mEnd;
+          latestPog = mPog;
+          latestIdleRaw = mIdleRaw;
+          runningBal = mEnd;
+          totalIn += mIn;
+          totalPog += mPog;
         }
       });
 
       if (anyFiscalCell) {
-        const lastQty = 0;
-        const sellIn = totalIn;
-        const currentQty = latestIdle;
-        const pog = lastQty + sellIn - currentQty;
-        const sellOut = pog > 0 ? pog : 0;
+        const lastQty = initialCarryoverOpening;
+        const sellIn = Number(totalIn.toFixed(4));
+        const currentQty = latestBalance;
+        const pog = Number(totalPog.toFixed(4));
+        const sellOut = pog;
+        const openingBeforeLatest = prevActiveBalance ?? initialCarryoverOpening;
         const idleStock =
-          currentQty > 0 &&
-          (prevActiveIdle !== null
-            ? currentQty === prevActiveIdle && latestIn === 0
-            : latestPog === 0)
-            ? currentQty
-            : 0;
+          latestIdleRaw !== undefined
+            ? latestIdleRaw
+            : Number((openingBeforeLatest - latestPog).toFixed(4));
         return { lastQty, sellIn, currentQty, pog, sellOut, idleStock };
       }
 
@@ -3095,7 +3402,7 @@ const Dashboard = ({
         currentQty: fallbackStock,
         pog: 0,
         sellOut: 0,
-        idleStock: fallbackStock > 0 ? fallbackStock : 0,
+        idleStock: 0,
       };
     },
     [FISCAL_MONTH_COLS],
@@ -3251,7 +3558,7 @@ const Dashboard = ({
             item.currentQty > 0 ||
             item.sellIn > 0 ||
             item.sellOut > 0 ||
-            item.idleStock > 0 ||
+            item.idleStock !== 0 ||
             item.pog !== 0,
         );
     },
@@ -3571,7 +3878,6 @@ const Dashboard = ({
         const qty = safeParseFloat(d.stock);
         monthlyMap[cfg.key].stockIn += qty;
         monthlyMap[cfg.key].ending += qty;
-        if (qty > 0) monthlyMap[cfg.key].idle += qty;
         return;
       }
 
@@ -3587,13 +3893,14 @@ const Dashboard = ({
           ? runningQty
           : 0;
         const openingVal = hasStarted ? runningQty : 0;
-        const pogVal = openingVal + inVal - endingVal;
+        const recordedPog = hasCell ? safeParseFloat(d["pog_" + cfg.prop]) : 0;
+        const pogVal = hasCell
+          ? (recordedPog > 0 ? recordedPog : Math.max(0, openingVal + inVal - endingVal))
+          : 0;
         const idleVal =
-          endingVal > 0 &&
-          pogVal === 0 &&
-          (hasCell ? inVal === 0 || endingVal === openingVal : hasStarted)
-            ? endingVal
-            : 0;
+          hasCell && d["idle_raw_" + cfg.prop] !== undefined
+            ? safeParseFloat(d["idle_raw_" + cfg.prop])
+            : Number((openingVal - Math.max(0, pogVal)).toFixed(4));
 
         if (hasCell || hasStarted) {
           monthlyMap[cfg.key].opening += openingVal;
@@ -3687,6 +3994,7 @@ const Dashboard = ({
     let totalSellOut = 0;
     let totalCurrentStock = 0;
     let totalIdleStock = 0;
+    let totalPog = 0;
 
     pogDataOverviewFiltered.forEach((item) => {
       totalOpeningStock += safeParseFloat(item.lastQty);
@@ -3694,9 +4002,8 @@ const Dashboard = ({
       totalSellOut += safeParseFloat(item.sellOut);
       totalCurrentStock += safeParseFloat(item.currentQty);
       totalIdleStock += safeParseFloat(item.idleStock);
+      totalPog += safeParseFloat(item.pog);
     });
-
-    let totalPog = totalOpeningStock + totalSellIn - totalCurrentStock;
 
     // Grouping dimension: group by area, province, sales_agronomist, business_solution, material, or distributor
     const groupMap: Record<
@@ -4220,6 +4527,8 @@ const Dashboard = ({
               leafKey = item.category || "Belum Terpetakan";
             else if (pogSubGroupBy === "crops")
               leafKey = item.crops || "Belum Terpetakan";
+            else if (pogSubGroupBy === "area_crops")
+              leafKey = `${item.area || "Belum Terpetakan"} - ${item.crops || "Belum Terpetakan"}`;
 
             if (!leafGroups[leafKey]) {
               leafGroups[leafKey] = {
@@ -4349,6 +4658,8 @@ const Dashboard = ({
                   leafKey = item.category || "Belum Terpetakan";
                 else if (pogSubGroupBy === "crops")
                   leafKey = item.crops || "Belum Terpetakan";
+                else if (pogSubGroupBy === "area_crops")
+                  leafKey = `${item.area || "Belum Terpetakan"} - ${item.crops || "Belum Terpetakan"}`;
 
                 if (!leafGroups[leafKey]) {
                   leafGroups[leafKey] = {
@@ -4828,7 +5139,9 @@ const Dashboard = ({
       }
 
       let finalCondition = d.condition || "tetap";
-      if (prevVal > 0) {
+      if (String(d.condition || "").trim().toLowerCase() === "habis") {
+        finalCondition = "habis";
+      } else if (prevVal > 0) {
         if (currVal > prevVal) finalCondition = "bertambah";
         else if (currVal < prevVal) finalCondition = "berkurang";
         else finalCondition = "tetap";
@@ -4836,9 +5149,11 @@ const Dashboard = ({
         finalCondition =
           d.condition === "new" || d.condition === "baru" || d.isNew
             ? "new"
-            : m.pog > 0
-              ? "berkurang"
-              : "tetap";
+            : m.sellIn > 0 && m.pog === 0
+              ? "bertambah"
+              : m.pog > 0
+                ? "berkurang"
+                : "tetap";
       } else {
         finalCondition = "tetap";
       }
@@ -4851,7 +5166,7 @@ const Dashboard = ({
     });
   }, [scopedWorkingData, filterBelowMonth, FISCAL_MONTH_COLS, computeRowPeriodMetrics]);
 
-  const summaryData = useMemo(() => {
+  const enrichedSummaryData = useMemo(() => {
     const scopedKiosks = isBusinessAnalyst ? allKiosks : myKiosks;
     const empById: Record<string, any> = {};
     (isBusinessAnalyst ? employees : teamScope.emps).forEach((e) => {
@@ -4867,7 +5182,6 @@ const Dashboard = ({
       }
     });
 
-    // Pre-compute maps to optimize from O(N * M) to O(N + M)
     const kiosksMapById: Record<string, any> = {};
     const kiosksMapByCleanName: Record<string, any> = {};
     const kiosksMapByNameAndPic: Record<string, any> = {};
@@ -4907,7 +5221,7 @@ const Dashboard = ({
       return d && !isNaN(d.getTime()) ? d : null;
     };
 
-    const enrichedData = dynamicWorkingData.map((item) => {
+    return dynamicWorkingData.map((item) => {
       const d = parseDate(item.timestamp);
       const itemMonth = d ? d.getMonth() : null;
       const itemYear = d ? d.getFullYear() : null;
@@ -4990,14 +5304,28 @@ const Dashboard = ({
         itemYear,
       };
     });
+  }, [
+    dynamicWorkingData,
+    isBusinessAnalyst,
+    allKiosks,
+    myKiosks,
+    employees,
+    teamScope.emps,
+    activeTeamMembers,
+    normalizeName,
+    userData,
+    computedTeamProfiles,
+    teamUpLines,
+    teamAreas,
+    workingCategoryMap,
+  ]);
 
-    enrichedSummaryDataRef.current = enrichedData;
-
+  const teamSummaryData = useMemo(() => {
     const teamMembersCleanSet = new Set(
       activeTeamMembers.map((m) => cleanForMatch(m)).filter(Boolean),
     );
 
-    const teamData = enrichedData.filter((item) => {
+    return enrichedSummaryData.filter((item) => {
       if (isBusinessAnalyst) {
         return checkCropMatch(item.crops, filterBelowCrop);
       }
@@ -5020,6 +5348,18 @@ const Dashboard = ({
       const isCropMatch = checkCropMatch(item.crops, filterBelowCrop);
       return isTeamMember && isCropMatch;
     });
+  }, [
+    enrichedSummaryData,
+    activeTeamMembers,
+    isBusinessAnalyst,
+    filterBelowCrop,
+    teamMemberIds,
+    myKioskIds,
+    computedTeamProfiles,
+  ]);
+
+  const summaryData = useMemo(() => {
+    const teamData = teamSummaryData;
 
     if (summaryGroupBy === "subordinate") {
       const teamMembersUplines: Record<string, string | null> = {};
@@ -5110,6 +5450,7 @@ const Dashboard = ({
             else if (summarySubGroupBy === "area") leafKey = item.area || "Belum Terpetakan";
             else if (summarySubGroupBy === "category") leafKey = item.category || "Belum Terpetakan";
             else if (summarySubGroupBy === "crops") leafKey = item.crops || "Belum Terpetakan";
+            else if (summarySubGroupBy === "area_crops") leafKey = `${item.area || "Belum Terpetakan"} - ${item.crops || "Belum Terpetakan"}`;
 
             if (!leafGroups[leafKey]) {
               leafGroups[leafKey] = {
@@ -5247,6 +5588,7 @@ const Dashboard = ({
                 else if (summarySubGroupBy === "category")
                   leafKey = item.category || "Belum Terpetakan";
                 else if (summarySubGroupBy === "crops") leafKey = item.crops || "Belum Terpetakan";
+                else if (summarySubGroupBy === "area_crops") leafKey = `${item.area || "Belum Terpetakan"} - ${item.crops || "Belum Terpetakan"}`;
 
                 if (!leafGroups[leafKey]) {
                   leafGroups[leafKey] = {
@@ -5532,20 +5874,15 @@ const Dashboard = ({
       })
       .sort((a, b) => b.total - a.total);
   }, [
-    dynamicWorkingData,
-    kiosks,
+    teamSummaryData,
     activeTeamMembers,
     summaryGroupBy,
     summarySubGroupBy,
     userData,
-    filterBelowCrop,
-    teamSubordinates,
-    teamAreas,
     teamUpLines,
     teamPositions,
     teamLevels,
-    filterBelowMonth,
-    isBusinessAnalyst,
+    userLevel,
   ]);
 
   const filteredSummaryData = useMemo(() => {
@@ -5672,7 +6009,6 @@ const Dashboard = ({
             0,
           );
           return { ...row, selectedTotal: rowSelectedTotal };
-          return null;
         }
       })
       .filter(Boolean);
@@ -5716,22 +6052,10 @@ const Dashboard = ({
 
   const handleDownloadSummaryExcel = async () => {
     const XLSX = await import("xlsx");
-    const teamMembersCleanSet = new Set(
-      activeTeamMembers.map((m) => cleanForMatch(m)).filter(Boolean),
-    );
-    
-    const currentMonth = new Date().getMonth();
-    const currentYear = new Date().getFullYear();
 
-    // Filter enriched data to match team members and active crop + month + chosen aging clusters
-    const displayedRawItems = (enrichedSummaryDataRef.current || []).filter(
-      (item) => {
-        const isTeamMember = isBusinessAnalyst || teamMembersCleanSet.has(cleanForMatch(item.pic));
-        const isCropMatch = checkCropMatch(item.crops, filterBelowCrop);
-        const isClusterMatch = selectedClusters.includes(item.cluster);
-
-        return isTeamMember && isCropMatch && isClusterMatch;
-      },
+    // Filter enriched data to match team members, active crop, and chosen aging clusters
+    const displayedRawItems = teamSummaryData.filter((item) =>
+      selectedClusters.includes(item.cluster),
     );
 
     if (displayedRawItems.length === 0) {
@@ -5822,9 +6146,9 @@ const Dashboard = ({
       total.sellOut += Number(item.sellOut) || 0;
       total.totalInv += Number(item.totalInv) || 0;
       total.idleStock += Number(item.idleStock) || 0;
+      total.pog += Number(item.pog) || 0;
     });
-    total.pog = total.lastQty + total.sellIn - total.currentQty;
-    
+
     return total;
   }, [pogDataProcessed, activePogMembers, filterBelowCrop, pogGroupBy, userLevel, isBusinessAnalyst]);
 
@@ -5856,8 +6180,8 @@ const Dashboard = ({
       total.sellOut += row.sellOut || 0;
       total.totalInv += row.totalInv || 0;
       total.idleStock += row.idleStock || 0;
+      total.pog += Number(row.pog) || 0;
     });
-    total.pog = total.lastQty + total.sellIn - total.currentQty;
     return total;
   }, [pogDataProcessed, activeTeamMembers, filterBelowCrop, isBusinessAnalyst]);
 
@@ -5890,19 +6214,8 @@ const Dashboard = ({
   }, [mappingPic, totalTeamStats, teamStats]);
 
   const grandTotalStats = useMemo(() => {
-    const teamMembersCleanSet = new Set(
-      activeTeamMembers.map((m) => cleanForMatch(m)).filter(Boolean),
-    );
-    
-
-    const displayedRawItems = (enrichedSummaryDataRef.current || []).filter(
-      (item) => {
-        const isTeamMember = isBusinessAnalyst || teamMembersCleanSet.has(cleanForMatch(item.pic));
-        const isCropMatch = checkCropMatch(item.crops, filterBelowCrop);
-        const isClusterMatch = selectedClusters.includes(item.cluster);
-
-        return isTeamMember && isCropMatch && isClusterMatch;
-      },
+    const displayedRawItems = teamSummaryData.filter((item) =>
+      selectedClusters.includes(item.cluster),
     );
 
     const groupData: Record<
@@ -5940,7 +6253,7 @@ const Dashboard = ({
       }));
 
     return sortedGroups;
-  }, [summaryData, activeTeamMembers, filterBelowCrop, selectedClusters, grandTotalViewBy, teamProvinces, isBusinessAnalyst]);
+  }, [teamSummaryData, selectedClusters, grandTotalViewBy, teamProvinces]);
 
   const categoryFillingStats = useMemo(() => {
     let total = 0;
@@ -6065,6 +6378,104 @@ const Dashboard = ({
       };
     });
   }, [categoryDistributionStats]);
+
+  const fullTeamCategoryDistributionStats = useMemo(() => {
+    const counts: Record<string, number> = {};
+    let total = 0;
+
+    myKiosks.forEach((k) => {
+      total++;
+      let cat = getValidCategory(
+        k.category,
+        undefined,
+        k.name,
+        workingCategoryMap,
+      );
+      if (!cat || cat === "-") {
+        cat = "Uncategorized";
+      }
+
+      const lowerCat = cat.toLowerCase();
+      if (
+        lowerCat === "uncategorized" ||
+        lowerCat === "n/a" ||
+        lowerCat === "unknown"
+      ) {
+        cat = "Uncategorized";
+      } else if (lowerCat === "r1") {
+        cat = "R1";
+      } else if (lowerCat === "r2") {
+        cat = "R2";
+      } else if (lowerCat === "distributor") {
+        cat = "Distributor";
+      } else {
+        cat = cat.charAt(0).toUpperCase() + cat.slice(1);
+      }
+
+      counts[cat] = (counts[cat] || 0) + 1;
+    });
+
+    const data = Object.entries(counts)
+      .map(([name, value]) => ({ name, value }))
+      .sort((a, b) => {
+        const order = ["distributor", "r1", "r2"];
+        const idxA = order.indexOf(a.name.toLowerCase());
+        const idxB = order.indexOf(b.name.toLowerCase());
+        if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+        if (idxA !== -1) return -1;
+        if (idxB !== -1) return 1;
+        return b.value - a.value;
+      });
+
+    return { data, total };
+  }, [myKiosks, workingCategoryMap]);
+
+  const fullTeamCategoryChartSegments = useMemo(() => {
+    const { data, total } = fullTeamCategoryDistributionStats;
+    if (total === 0 || data.length === 0) return [];
+
+    let accumulatedPercent = 0;
+    const circumference = 2 * Math.PI * 95;
+
+    const getCategoryColor = (name: string, idx: number) => {
+      const lower = name.toLowerCase();
+      if (lower === "gold") return "#f59e0b";
+      if (lower === "silver") return "#cbd5e1";
+      if (lower === "bronze") return "#b45309";
+      if (lower === "distributor") return "rgba(255, 255, 255, 0.35)";
+      if (lower === "r1") return "#ffffff";
+      if (lower === "r2") return "#2563eb";
+      if (lower === "uncategorized" || lower === "unknown" || lower === "-")
+        return "#94a3b8";
+
+      const COLORS = [
+        "rgba(255, 255, 255, 0.35)",
+        "#ffffff",
+        "#2563eb",
+        "#f59e0b",
+        "#fb923c",
+        "#f43f5e",
+        "#2dd4bf",
+        "#94a3b8",
+      ];
+      return COLORS[idx % COLORS.length];
+    };
+
+    return data.map((item, idx) => {
+      const percentage = total > 0 ? (item.value / total) * 100 : 0;
+      const strokeLength = (percentage / 100) * circumference;
+      const strokeOffset =
+        circumference - (accumulatedPercent / 100) * circumference;
+      accumulatedPercent += percentage;
+      return {
+        ...item,
+        percentage,
+        strokeDasharray: `${strokeLength} ${circumference - strokeLength}`,
+        strokeDashoffset: strokeOffset,
+        color: getCategoryColor(item.name, idx),
+      };
+    });
+  }, [fullTeamCategoryDistributionStats]);
 
 
   const SHORTCUT_ROLES = useMemo(
@@ -6945,7 +7356,7 @@ const Dashboard = ({
             handleDeleteLocal={handleDeleteLocal}
             handleUploadActivity={handleUploadActivity}
             isSyncing={isSyncing}
-            hasChanges={hasChanges}
+            hasChanges={hasChangesForSelectedKiosk}
             isActionLoading={isActionLoading}
             isScannerOpen={isScannerOpen}
             setIsScannerOpen={setIsScannerOpen}
@@ -7017,11 +7428,11 @@ const Dashboard = ({
             setIsSummaryFilterOpen={setIsSummaryFilterOpen}
             isPogFilterOpen={isPogFilterOpen}
             setIsPogFilterOpen={setIsPogFilterOpen}
-            activeVisitStats={activeVisitStats}
-            mappingPic={mappingPic}
+            activeVisitStats={totalTeamStats}
+            mappingPic="All Team"
             normalizeName={normalizeName}
-            categoryDistributionStats={categoryDistributionStats}
-            categoryChartSegments={categoryChartSegments}
+            categoryDistributionStats={fullTeamCategoryDistributionStats}
+            categoryChartSegments={fullTeamCategoryChartSegments}
             summaryGroupBy={summaryGroupBy}
             setSummaryGroupBy={setSummaryGroupBy}
             summarySubGroupBy={summarySubGroupBy}
@@ -7052,11 +7463,11 @@ const Dashboard = ({
             setIsSummaryFilterOpen={setIsSummaryFilterOpen}
             isPogFilterOpen={isPogFilterOpen}
             setIsPogFilterOpen={setIsPogFilterOpen}
-            activeVisitStats={activeVisitStats}
-            mappingPic={mappingPic}
+            activeVisitStats={totalTeamStats}
+            mappingPic="All Team"
             normalizeName={normalizeName}
-            categoryDistributionStats={categoryDistributionStats}
-            categoryChartSegments={categoryChartSegments}
+            categoryDistributionStats={fullTeamCategoryDistributionStats}
+            categoryChartSegments={fullTeamCategoryChartSegments}
             pogGroupBy={pogGroupBy}
             setPogGroupBy={setPogGroupBy}
             pogSubGroupBy={pogSubGroupBy}

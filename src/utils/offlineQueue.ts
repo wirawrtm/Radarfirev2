@@ -103,9 +103,7 @@ export function saveHomeUnsavedDrafts(items: any[]): void {
         i &&
         (i.isNew ||
           i.isEdited ||
-          (i.condition && i.condition !== "tetap") ||
-          String(i.user || "").trim().toLowerCase() !==
-            String(i.originalUser || "").trim().toLowerCase()),
+          String(i.condition || "").trim().toLowerCase() === "habis"),
     );
     if (dirty.length === 0) {
       localStorage.removeItem(HOME_DRAFT_KEY);
