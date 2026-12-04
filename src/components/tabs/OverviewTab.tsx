@@ -1457,68 +1457,284 @@ export default function OverviewTab({
             </div>
           )}
 
-          {weeklyProgressReport.hasWeeklyData && (
-            <div className="h-52 w-full font-sans pt-1">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart
-                  data={weeklyProgressReport.weeks}
-                  margin={{ top: 15, right: 15, left: -15, bottom: 0 }}
+          {(() => {
+            const toUnitNum = (kg: number) =>
+              Number((overviewUseMt ? kg / 1000 : kg).toFixed(2));
+            const activeUnit = overviewUseMt ? "MT" : "Kg";
+
+            const weeklySumIn = weeklyProgressReport.weeks.reduce(
+              (acc, w) => acc + (Number(w.stockIn) || 0),
+              0,
+            );
+            const weeklySumPog = weeklyProgressReport.weeks.reduce(
+              (acc, w) => acc + (Number(w.pog) || 0),
+              0,
+            );
+            const latestVisitedWeek = [...weeklyProgressReport.weeks]
+              .reverse()
+              .find((w) => w.visitedKiosks > 0 || w.lotCount > 0);
+            const weeklyIdleSnapshot = latestVisitedWeek
+              ? Number(latestVisitedWeek.idle) || 0
+              : 0;
+
+            const totalChartItems = weeklyProgressReport.hasWeeklyData
+              ? [
+                  {
+                    name: "Total Stock In",
+                    kg: weeklySumIn,
+                    value: toUnitNum(weeklySumIn),
+                    color: "#2563eb",
+                  },
+                  {
+                    name: "Idle Terakhir",
+                    kg: weeklyIdleSnapshot,
+                    value: toUnitNum(weeklyIdleSnapshot),
+                    color: weeklyIdleSnapshot < 0 ? "#e11d48" : "#f59e0b",
+                  },
+                  {
+                    name: "Total POG",
+                    kg: weeklySumPog,
+                    value: toUnitNum(weeklySumPog),
+                    color: "#10b981",
+                  },
+                ]
+              : [
+                  {
+                    name: "Opening Inv",
+                    kg: overviewStats.totalOpeningStock,
+                    value: toUnitNum(overviewStats.totalOpeningStock),
+                    color: "#d97706",
+                  },
+                  {
+                    name: "Stock In",
+                    kg: overviewStats.totalSellIn,
+                    value: toUnitNum(overviewStats.totalSellIn),
+                    color: "#16a34a",
+                  },
+                  {
+                    name: "Idle Stock",
+                    kg: overviewStats.totalIdleStock,
+                    value: toUnitNum(overviewStats.totalIdleStock),
+                    color:
+                      overviewStats.totalIdleStock < 0 ? "#e11d48" : "#4f46e5",
+                  },
+                  {
+                    name: "POG",
+                    kg: overviewStats.totalPog,
+                    value: toUnitNum(overviewStats.totalPog),
+                    color: "#2563eb",
+                  },
+                  {
+                    name: "Ending Inv",
+                    kg: overviewStats.totalCurrentStock,
+                    value: toUnitNum(overviewStats.totalCurrentStock),
+                    color: "#9333ea",
+                  },
+                ];
+
+            const renderTotalChartCard = (isCompactSideCard: boolean) => (
+              <div className="rounded-2xl border border-[#e6e7f7] bg-[#fbfaff] p-4 flex flex-col justify-between gap-2.5 h-full">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-extrabold text-[#181a2c] tracking-tight">
+                      Chart Total (
+                      {weeklyProgressReport.hasWeeklyData
+                        ? `W1–W4 · ${weeklyProgressReport.monthLabel}`
+                        : filterBelowMonth && filterBelowMonth !== "All"
+                          ? filterBelowMonth
+                          : "Semua Bulan"}
+                      )
+                    </h4>
+                    <p className="text-[10px] text-[#646987] mt-0.5">
+                      {weeklyProgressReport.hasWeeklyData
+                        ? `Akumulasi mingguan dalam satuan ${activeUnit}`
+                        : `Ringkasan total metrik dalam satuan ${activeUnit}`}
+                    </p>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-lg bg-white border border-[#dce2ff] text-[10px] font-bold text-[#154be2] font-mono shrink-0">
+                    {activeUnit}
+                  </span>
+                </div>
+
+                <div
+                  className={`${isCompactSideCard ? "h-48" : "h-56"} w-full font-sans`}
                 >
-                  <CartesianGrid strokeDasharray="4 4" vertical={false} stroke="#e2e8f0" />
-                  <XAxis
-                    dataKey="weekLabel"
-                    tick={{ fill: "#4e5572", fontSize: 10, fontWeight: 700 }}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <YAxis
-                    tick={{ fill: "#8E94B7", fontSize: 9, fontWeight: 500 }}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: "white",
-                      borderRadius: "14px",
-                      border: "1px solid #e1e7ff",
-                      boxShadow: "0 10px 30px rgba(0,0,0,0.06)",
-                    }}
-                    labelStyle={{ fontSize: "11px", fontWeight: "bold", color: "#181a2c" }}
-                    itemStyle={{ fontSize: "10px", padding: "1px 0" }}
-                    formatter={(val: any) =>
-                      formatOverviewWithUnit(Number(val) || 0, overviewUseMt)
-                    }
-                  />
-                  <Legend
-                    iconSize={10}
-                    iconType="circle"
-                    wrapperStyle={{ fontSize: "10px", fontWeight: "bold", marginTop: "6px" }}
-                  />
-                  <Bar
-                    dataKey="stockIn"
-                    name={`Stock In (${overviewUseMt ? "MT" : "Kg"})`}
-                    fill="#2563eb"
-                    radius={[6, 6, 0, 0]}
-                    maxBarSize={36}
-                  />
-                  <Bar
-                    dataKey="idle"
-                    name={`Idle (${overviewUseMt ? "MT" : "Kg"})`}
-                    fill="#f59e0b"
-                    radius={[6, 6, 0, 0]}
-                    maxBarSize={36}
-                  />
-                  <Bar
-                    dataKey="pog"
-                    name={`POG (${overviewUseMt ? "MT" : "Kg"})`}
-                    fill="#10b981"
-                    radius={[6, 6, 0, 0]}
-                    maxBarSize={36}
-                  />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          )}
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={totalChartItems}
+                      margin={{ top: 22, right: 12, left: -10, bottom: 4 }}
+                    >
+                      <CartesianGrid
+                        strokeDasharray="4 4"
+                        vertical={false}
+                        stroke="#e2e8f0"
+                      />
+                      <XAxis
+                        dataKey="name"
+                        tick={{ fill: "#4e5572", fontSize: 10, fontWeight: 700 }}
+                        axisLine={false}
+                        tickLine={false}
+                        interval={0}
+                      />
+                      <YAxis
+                        tick={{ fill: "#8E94B7", fontSize: 9, fontWeight: 500 }}
+                        axisLine={false}
+                        tickLine={false}
+                      />
+                      <Tooltip
+                        cursor={{ fill: "rgba(21, 75, 226, 0.04)" }}
+                        contentStyle={{
+                          backgroundColor: "white",
+                          borderRadius: "14px",
+                          border: "1px solid #e1e7ff",
+                          boxShadow: "0 10px 30px rgba(0,0,0,0.06)",
+                        }}
+                        labelStyle={{
+                          fontSize: "11px",
+                          fontWeight: "bold",
+                          color: "#181a2c",
+                        }}
+                        itemStyle={{ fontSize: "10px", padding: "1px 0" }}
+                        formatter={(_val: any, _name: any, item: any) => [
+                          formatOverviewWithUnit(
+                            Number(item?.payload?.kg) || 0,
+                            overviewUseMt,
+                          ),
+                          "Total",
+                        ]}
+                      />
+                      <Bar
+                        dataKey="value"
+                        name={`Total (${activeUnit})`}
+                        radius={[6, 6, 0, 0]}
+                        maxBarSize={44}
+                      >
+                        {totalChartItems.map((entry) => (
+                          <Cell key={entry.name} fill={entry.color} />
+                        ))}
+                        <LabelList
+                          dataKey="value"
+                          position="top"
+                          offset={6}
+                          style={{
+                            fontSize: 9.5,
+                            fontWeight: 700,
+                            fill: "#181a2c",
+                          }}
+                          formatter={(val: any) => {
+                            const num = Number(val);
+                            if (!Number.isFinite(num)) return "";
+                            return overviewUseMt
+                              ? num.toLocaleString("id-ID", {
+                                  maximumFractionDigits: 2,
+                                })
+                              : Math.round(num).toLocaleString("id-ID");
+                          }}
+                        />
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+            );
+
+            if (weeklyProgressReport.hasWeeklyData) {
+              return (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch pt-1">
+                  <div className="lg:col-span-7 rounded-2xl border border-[#e6e7f7] bg-white p-4 flex flex-col justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-extrabold text-[#181a2c] tracking-tight">
+                        Pergerakan W1–W4 ({weeklyProgressReport.monthLabel})
+                      </h4>
+                      <p className="text-[10px] text-[#646987] mt-0.5">
+                        Perbandingan mingguan dalam satuan {activeUnit}
+                      </p>
+                    </div>
+                    <div className="h-52 w-full font-sans pt-1">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={weeklyProgressReport.weeks}
+                          margin={{ top: 15, right: 15, left: -15, bottom: 0 }}
+                        >
+                          <CartesianGrid
+                            strokeDasharray="4 4"
+                            vertical={false}
+                            stroke="#e2e8f0"
+                          />
+                          <XAxis
+                            dataKey="weekLabel"
+                            tick={{ fill: "#4e5572", fontSize: 10, fontWeight: 700 }}
+                            axisLine={false}
+                            tickLine={false}
+                          />
+                          <YAxis
+                            tick={{ fill: "#8E94B7", fontSize: 9, fontWeight: 500 }}
+                            axisLine={false}
+                            tickLine={false}
+                          />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: "white",
+                              borderRadius: "14px",
+                              border: "1px solid #e1e7ff",
+                              boxShadow: "0 10px 30px rgba(0,0,0,0.06)",
+                            }}
+                            labelStyle={{
+                              fontSize: "11px",
+                              fontWeight: "bold",
+                              color: "#181a2c",
+                            }}
+                            itemStyle={{ fontSize: "10px", padding: "1px 0" }}
+                            formatter={(val: any) =>
+                              formatOverviewWithUnit(
+                                Number(val) || 0,
+                                overviewUseMt,
+                              )
+                            }
+                          />
+                          <Legend
+                            iconSize={10}
+                            iconType="circle"
+                            wrapperStyle={{
+                              fontSize: "10px",
+                              fontWeight: "bold",
+                              marginTop: "6px",
+                            }}
+                          />
+                          <Bar
+                            dataKey="stockIn"
+                            name={`Stock In (${activeUnit})`}
+                            fill="#2563eb"
+                            radius={[6, 6, 0, 0]}
+                            maxBarSize={36}
+                          />
+                          <Bar
+                            dataKey="idle"
+                            name={`Idle (${activeUnit})`}
+                            fill="#f59e0b"
+                            radius={[6, 6, 0, 0]}
+                            maxBarSize={36}
+                          />
+                          <Bar
+                            dataKey="pog"
+                            name={`POG (${activeUnit})`}
+                            fill="#10b981"
+                            radius={[6, 6, 0, 0]}
+                            maxBarSize={36}
+                          />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+                  <div className="lg:col-span-5">
+                    {renderTotalChartCard(true)}
+                  </div>
+                </div>
+              );
+            }
+
+            return <div className="pt-1">{renderTotalChartCard(false)}</div>;
+          })()}
         </div>
       )}
 
