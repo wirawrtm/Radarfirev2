@@ -103,6 +103,7 @@ const HomeTab = lazyWithRetry(() => import("./tabs/HomeTab"));
 const PartnerTab = lazyWithRetry(() => import("./tabs/PartnerTab"));
 const StockSummaryTab = lazyWithRetry(() => import("./tabs/StockSummaryTab"));
 const PogTab = lazyWithRetry(() => import("./tabs/PogTab"));
+const WeeklyMonitoringTab = lazyWithRetry(() => import("./tabs/WeeklyMonitoringTab"));
 const AccessTab = lazyWithRetry(() => import("./tabs/AccessTab"));
 const TempTab = lazyWithRetry(() => import("./tabs/TempTab"));
 
@@ -6782,7 +6783,7 @@ const Dashboard = ({
     <div
       className={`w-full max-w-2xl mx-auto md:max-w-none px-5 ${
         isFullscreen ? "lg:px-6" : "lg:px-8"
-      } pb-8 md:pb-12 md:h-full md:overflow-y-auto md:overflow-x-hidden desktop-scrollbar scroll-smooth relative`}
+      } pb-8 md:pb-0 md:h-full md:overflow-y-auto md:overflow-x-hidden desktop-scrollbar scroll-smooth relative`}
     >
       <div className="flex items-stretch gap-2 mb-8 mt-6 -ml-2.5">
         <button
@@ -7481,6 +7482,35 @@ const Dashboard = ({
           />
         )}
 
+        {activeTab === "weekly" && (
+          <WeeklyMonitoringTab
+            scopedRawWorkingData={scopedRawWorkingData}
+            myKiosks={myKiosks}
+            allKiosks={allKiosks}
+            isBusinessAnalyst={isBusinessAnalyst}
+            teamMembers={teamMembers}
+            teamAreas={teamAreas}
+            teamPositions={teamPositions}
+            employees={activeEmployees}
+            activeWeekConfig={activeWeekConfig}
+            effectiveInputMonthKey={effectiveInputMonthKey}
+            effectiveInputWeekKey={effectiveInputWeekKey}
+            filterBelowMonth={filterBelowMonth}
+            setFilterBelowMonth={setFilterBelowMonth}
+            filterBelowCrop={filterBelowCrop}
+            setFilterBelowCrop={setFilterBelowCrop}
+            overviewUseMt={overviewUseMt}
+            workingCategoryMap={workingCategoryMap}
+            normalizeName={normalizeName}
+            userData={userData}
+            onSelectPartnerForInput={(partnerName, targetWeekKey, targetDateIso) => {
+              if (targetDateIso) setSelectedVisitDate(targetDateIso);
+              setSelectedWeekOverride(targetWeekKey || null);
+              handleChannelClick(partnerName);
+            }}
+          />
+        )}
+
         {activeTab === "analyze" && (
           <AnalyzeTab
             allPeriodPogItems={allPeriodPogItems}
@@ -7570,6 +7600,8 @@ const Dashboard = ({
           />
         )}
       </Suspense>
+
+      <div className="hidden md:block h-12 shrink-0" aria-hidden="true" />
 
       <LogoutConfirmModal
         isOpen={isLogoutModalOpen}

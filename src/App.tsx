@@ -163,6 +163,7 @@ export default function App() {
         partner: true,
         stock: true,
         pog: true,
+        weekly: true,
         overview: true,
         analyze: true,
         temp: true,
@@ -189,6 +190,9 @@ export default function App() {
         partner: rules.partner ?? true,
         stock: rules.stock ?? true,
         pog: rules.pog ?? true,
+        weekly:
+          (rules as any).weekly ??
+          ((rules.pog ?? true) || (rules.overview ?? true) || (rules.analyze ?? true)),
         overview: rules.overview ?? true,
         analyze: rules.analyze ?? true,
         temp: rules.temp ?? true,
@@ -200,6 +204,7 @@ export default function App() {
       partner: true,
       stock: true,
       pog: true,
+      weekly: true,
       overview: true,
       analyze: true,
       temp: true,
@@ -211,6 +216,7 @@ export default function App() {
   const hasPartnerTab = userData ? !!tabPermissions.partner : false;
   const hasStockTab = userData ? !!tabPermissions.stock : false;
   const hasPogTab = userData ? !!tabPermissions.pog : false;
+  const hasWeeklyTab = userData ? !!tabPermissions.weekly : false;
   const hasOverviewTab = userData ? !!tabPermissions.overview : false;
   const hasAnalyzeTab = userData ? !!tabPermissions.analyze : false;
   const hasTempTab = userData ? !!tabPermissions.temp : false;
@@ -224,6 +230,7 @@ export default function App() {
       (activeTab === "partner" && !hasPartnerTab) ||
       (activeTab === "summary" && !hasStockTab) ||
       (activeTab === "pog" && !hasPogTab) ||
+      (activeTab === "weekly" && !hasWeeklyTab) ||
       (activeTab === "temp" && !hasTempTab) ||
       (activeTab === "overview" && !hasOverviewTab) ||
       (activeTab === "analyze" && !hasAnalyzeTab) ||
@@ -236,6 +243,7 @@ export default function App() {
     else if (hasPartnerTab) fallback = "partner";
     else if (hasStockTab) fallback = "summary";
     else if (hasPogTab) fallback = "pog";
+    else if (hasWeeklyTab) fallback = "weekly";
     else if (hasTempTab) fallback = "temp";
     else if (hasAccessTab) fallback = "access";
 
@@ -251,6 +259,7 @@ export default function App() {
         (!hasPartnerTab && activeTab === "partner") ||
         (!hasStockTab && activeTab === "summary") ||
         (!hasPogTab && activeTab === "pog") ||
+        (!hasWeeklyTab && activeTab === "weekly") ||
         (!hasTempTab && activeTab === "temp") ||
         (!hasOverviewTab && activeTab === "overview") ||
         (!hasAnalyzeTab && activeTab === "analyze") ||
@@ -262,6 +271,7 @@ export default function App() {
       else if (hasPartnerTab) setActiveTab("partner");
       else if (hasStockTab) setActiveTab("summary");
       else if (hasPogTab) setActiveTab("pog");
+      else if (hasWeeklyTab) setActiveTab("weekly");
       else if (hasTempTab) setActiveTab("temp");
       else if (hasAccessTab) setActiveTab("access");
     }
@@ -272,6 +282,7 @@ export default function App() {
     hasPartnerTab,
     hasStockTab,
     hasPogTab,
+    hasWeeklyTab,
     hasTempTab,
     hasOverviewTab,
     hasAnalyzeTab,
@@ -587,6 +598,28 @@ export default function App() {
             </button>
           )}
 
+          {hasWeeklyTab && (
+            <button
+              onClick={() => setActiveTab("weekly")}
+              className={`flex items-center justify-center lg:justify-start gap-3 h-13 rounded-xl transition-all ${
+                activeTab === "weekly"
+                  ? "bg-[#154be2]/15 text-[#154be2] shadow-[0_4px_12px_rgba(21,75,226,0.12)] ring-1 ring-[#154be2]/15 font-bold"
+                  : "text-[#8E94B7] hover:bg-white/40 hover:text-[#181a2c]"
+              }`}
+            >
+              <span
+                className={`material-symbols-outlined ml-0 lg:ml-4 ${activeTab === "weekly" ? "font-normal" : ""}`}
+              >
+                calendar_view_week
+              </span>
+              <span
+                className={`font-semibold text-xs hidden whitespace-nowrap ${isSidebarExpanded ? "lg:block" : ""}`}
+              >
+                Weekly Monitor
+              </span>
+            </button>
+          )}
+
           {hasTempTab && (
             <button
               onClick={() => setActiveTab("temp")}
@@ -719,11 +752,11 @@ export default function App() {
             </span>
           </button>
 
-          <div className="flex flex-row items-center justify-around h-13 px-1.5">
+          <div className="flex flex-row items-center justify-start gap-0.5 h-13 px-1.5 overflow-x-auto no-scrollbar-x">
             {hasOverviewTab && (
               <button
                 onClick={() => setActiveTab("overview")}
-                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center shrink-0 h-11 px-2 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "overview"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -743,7 +776,7 @@ export default function App() {
             {hasAnalyzeTab && (
               <button
                 onClick={() => setActiveTab("analyze")}
-                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center shrink-0 h-11 px-2 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "analyze"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -763,7 +796,7 @@ export default function App() {
             {hasPartnerTab && (
               <button
                 onClick={() => setActiveTab("partner")}
-                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center shrink-0 h-11 px-2 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "partner"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -783,7 +816,7 @@ export default function App() {
             {hasStockTab && (
               <button
                 onClick={() => setActiveTab("summary")}
-                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center shrink-0 h-11 px-2 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "summary"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -803,7 +836,7 @@ export default function App() {
             {hasPogTab && (
               <button
                 onClick={() => setActiveTab("pog")}
-                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center shrink-0 h-11 px-2 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "pog"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -820,10 +853,30 @@ export default function App() {
               </button>
             )}
 
+            {hasWeeklyTab && (
+              <button
+                onClick={() => setActiveTab("weekly")}
+                className={`flex flex-col items-center justify-center shrink-0 h-11 px-2 rounded-xl transition-all duration-200 select-none ${
+                  activeTab === "weekly"
+                    ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
+                    : "text-[#8E94B7] hover:text-[#181a2c]"
+                }`}
+              >
+                <span
+                  className={`material-symbols-outlined text-[18px] leading-tight ${activeTab === "weekly" ? "font-semibold" : ""}`}
+                >
+                  calendar_view_week
+                </span>
+                <span className="text-[7px] font-bold uppercase tracking-wider leading-none mt-0.5">
+                  Weekly
+                </span>
+              </button>
+            )}
+
             {hasTempTab && (
               <button
                 onClick={() => setActiveTab("temp")}
-                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center shrink-0 h-11 px-2 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "temp"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"
@@ -843,7 +896,7 @@ export default function App() {
             {hasAccessTab && (
               <button
                 onClick={() => setActiveTab("access")}
-                className={`flex flex-col items-center justify-center h-11 px-1.5 rounded-xl transition-all duration-200 select-none ${
+                className={`flex flex-col items-center justify-center shrink-0 h-11 px-2 rounded-xl transition-all duration-200 select-none ${
                   activeTab === "access"
                     ? "bg-[#154be2]/12 text-[#154be2] font-extrabold"
                     : "text-[#8E94B7] hover:text-[#181a2c]"

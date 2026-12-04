@@ -120,7 +120,7 @@ export const StickyHorizontalScroll: React.FC<StickyHorizontalScrollProps> = ({
       </div>
 
       {metrics.hasOverflow && (
-        <div className="sticky bottom-3 z-30 mx-3 my-2 flex items-center gap-1.5 rounded-xl bg-white/95 backdrop-blur-md border border-[#d8d8f1] shadow-[0_8px_24px_rgba(24,26,44,0.12)] px-2 py-1.5">
+        <div className="sticky bottom-2 md:bottom-[2px] z-30 mx-3 mt-1 mb-0.5 flex items-center gap-1.5 rounded-xl bg-white/95 backdrop-blur-md border border-[#d8d8f1] shadow-[0_8px_24px_rgba(24,26,44,0.12)] px-2 py-1">
           <button
             type="button"
             onClick={() => scrollStep(-320)}
